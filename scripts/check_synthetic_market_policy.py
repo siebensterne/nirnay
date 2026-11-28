@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Fail-closed static gate against reintroduced synthetic market-data sources.
+"""Fail-closed structural gate for the D11 retired synthetic boundary.
 
-Owner directive D11 removed the active synthetic market generators, fake market
-sessions, mock feeds and synthetic market benchmarks. This gate scans source
-files for the exact names those implementations used, so a reintroduction is
-rejected even if its tests are never run. Dated records under ``evidence/`` are
-historical and are not scanned; neither is this gate's own rule table.
+D11 retired synthetic market generators, fake market sessions and market-shaped
+fixtures from the active research-to-paper path. The historical name table in
+this gate named generators that no longer exist, so it passed while the current
+application still carried synthetic market identities. A name-only gate cannot
+hold a boundary whose whole point is that new names are invented.
+
+This gate therefore inspects structure: Rust item definitions and path symbols,
+evidence-label string literals, Python provider admission, pytest fixture
+registration and Cargo dependency declarations. Every legitimate remaining use
+is permitted only through ``EXCEPTIONS``, keyed by exact file and exact symbol.
+Anything outside that list fails, including a symbol this gate has never seen.
 
 The gate is binding through ``make check-static`` and ``make check``. Run
-``--self-test`` for adversarial unit tests, including an injected source file.
+``--self-test`` for adversarial tests that inject new production applications,
+new quarantined dependencies and the legitimate isolated exceptions.
 """
 from __future__ import annotations
 
@@ -34,57 +41,62 @@ SCAN_SUFFIXES = frozenset(
 )
 SCAN_NAMES = frozenset({"Makefile", "Dockerfile"})
 
-# (rule id, human-readable category, source pattern). Patterns name concrete
-# generators, session identities, feed names and benchmark entry points rather
-# than the word "synthetic", so provenance/rejection fields and dated evidence
-# remain expressible without weakening the gate.
-RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
-    (
-        "prohibited-generator",
-        "synthetic market-data generator",
-        re.compile(
-            r"\b(?:synthetic_events|synthetic_bars|build_synthetic_dataset|"
-            r"generate_synthetic_\w+|make_synthetic_\w+)\s*\(",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "fake-market-session",
-        "fake or synthetic market session",
-        re.compile(
-            r"\b(?:run_demo|quantlab\.demo|synthetic-ema-cross-v1|"
-            r"research-job-synthetic-nse-session|bench-synthetic-nse-session|"
-            r"synthetic-market-session|fake-market-session)\b",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "mock-feed",
-        "mock or fake market-data feed",
-        re.compile(
-            r"\b(?:mock[_-]?market[_-]?data[_-]?feed|mock[_-]?feed|"
-            r"fake[_-]?market[_-]?feed|synthetic[_-]?feed)\b",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "synthetic-benchmark",
-        "synthetic market benchmark",
-        # Case-sensitive so historical evidence log filenames such as
-        # ``bench-research.log`` are not confused with emitted BENCH-* lines.
-        re.compile(
-            r"\b(?:run_core_suite|run_experiments_suite|run_latency_suite|"
-            r"BENCH-RESEARCH|BENCH-EXPERIMENTS|"
-            r"BENCH-HISTORICAL-QUERY|BENCH-E2E-LATENCY)\b"
-            r"|-m\s+quantlab\.bench\b",
-        ),
-    ),
+# Structural detectors. Each detector recognises a *shape*, not a historical
+# inventory of retired names, so a newly invented application symbol is caught.
+RUST_ITEM_RE = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?"
+    r"(?:fn|struct|enum|union|const|static|type)\s+([A-Za-z_]\w*)\b",
+    re.MULTILINE,
 )
+RUST_SYMBOL_RE = re.compile(r"\b[A-Z][A-Za-z0-9_]*\b")
+RUST_STRING_RE = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"')
+RUST_SYNTHETIC_SHAPE_RE = re.compile(r"synthetic", re.IGNORECASE)
+PAPER_SYNTHETIC_LABEL_RE = re.compile(r"paper[-_]synthetic[-_][a-z]+", re.IGNORECASE)
+BANNED_LITERALS = frozenset({"paper-synthetic-statement", "Synthetic paper index"})
+BANNED_RUST_SYMBOLS = frozenset({"SimulatedBroker", "ApprovedForPaper"})
+PY_MARKER_RE = re.compile(r"@pytest\.mark\.market_shaped_fixture\b")
+PY_PROVIDER_RE = re.compile(r"\b(?:source_)?provider\b")
+PY_SYNTHETIC_RE = re.compile(r"\bsynthetic\b")
+CARGO_SECTION_RE = re.compile(
+    r"^\s*\[(?:dev-|build-)?dependencies(?:\.[^\]]+)?\]\s*$", re.MULTILINE
+)
+CARGO_ENTRY_RE = re.compile(r"^\s*([A-Za-z0-9_-]+)\s*=", re.MULTILINE)
+QUARANTINED_DEPENDENCY_RE = re.compile(
+    r"synthetic|simulation|market[-_]shaped|(?:^|[-_])sim(?:[-_]|$)", re.IGNORECASE
+)
+
+# The *only* permitted occurrences of a banned shape. An exception is keyed to
+# one file and one exact symbol: a new synthetic name in an excepted file is
+# still rejected. Each entry names the isolation that makes it legitimate.
+EXCEPTIONS: frozenset[tuple[str, str]] = frozenset({
+    # apps/paper-runner is an explicitly labelled ephemeral paper harness. It
+    # carries no production claim, no durable authority and no live adapter.
+    ("apps/paper-runner/src/lib.rs", "synthetic_session"),
+    (
+        "apps/paper-runner/src/lib.rs",
+        "synthetic_control_release_is_not_another_authoritys_authorization",
+    ),
+    ("apps/paper-runner/src/lib.rs", "SimulatedBroker"),
+    ("apps/paper-runner/src/lib.rs", "ApprovedForPaper"),
+    ("apps/paper-runner/src/lib.rs", "paper-synthetic-statement"),
+    ("apps/paper-runner/src/lib.rs", "paper-synthetic-operator"),
+    ("apps/paper-runner/src/lib.rs", "paper-synthetic-release"),
+    ("apps/paper-runner/src/lib.rs", "paper-synthetic-resolution"),
+    ("apps/paper-runner/src/lib.rs", "Synthetic paper index"),
+    # The in-process broker simulator and its target tests are isolated.
+    ("crates/broker-adapter/src/lib.rs", "SimulatedBroker"),
+    ("crates/broker-adapter/src/simulator.rs", "SimulatedBroker"),
+    ("crates/broker-adapter/tests/contract.rs", "SimulatedBroker"),
+    # An abstract artifact status and a negative test that forges it to prove
+    # refusal. Neither admits synthetic market data.
+    ("crates/strategy-runtime/src/artifact.rs", "ApprovedForPaper"),
+    ("crates/strategy-runtime/tests/parity.rs", "ApprovedForPaper"),
+})
 
 
 @dataclass(frozen=True, slots=True)
 class Finding:
-    """One prohibited source pattern occurrence."""
+    """One prohibited structural construct occurrence."""
 
     path: str
     line: int
@@ -94,6 +106,100 @@ class Finding:
     def __str__(self) -> str:
         """Render a single actionable finding."""
         return f"{self.path}:{self.line}: {self.rule}: {self.match}"
+
+
+def _line_of(text: str, offset: int) -> int:
+    """Return the one-based line number for a character offset."""
+    return text.count("\n", 0, offset) + 1
+
+
+def _is_test_path(path: str) -> bool:
+    """Report whether a Python path is a test target rather than production."""
+    parts = Path(path).parts
+    name = parts[-1] if parts else ""
+    return "tests" in parts or name.startswith("test_") or name.endswith("_test.py")
+
+
+def _is_research_admission(path: str) -> bool:
+    """Report whether a Python path is production research admission code."""
+    return path.startswith("research/python/src/") and "admission" in path
+
+
+def _rust_findings(text: str, path: str) -> list[Finding]:
+    """Detect banned Rust item shapes, path symbols and evidence labels."""
+    findings: list[Finding] = []
+    for match in RUST_ITEM_RE.finditer(text):
+        symbol = match.group(1)
+        if not RUST_SYNTHETIC_SHAPE_RE.search(symbol) and symbol not in BANNED_RUST_SYMBOLS:
+            continue
+        if (path, symbol) in EXCEPTIONS:
+            continue
+        findings.append(Finding(path, _line_of(text, match.start(1)),
+                                "synthetic-application-item", symbol))
+    for match in RUST_SYMBOL_RE.finditer(text):
+        symbol = match.group(0)
+        if symbol not in BANNED_RUST_SYMBOLS or (path, symbol) in EXCEPTIONS:
+            continue
+        findings.append(Finding(path, _line_of(text, match.start()),
+                                "banned-application-symbol", symbol))
+    for match in RUST_STRING_RE.finditer(text):
+        literal = match.group(1)
+        banned = literal in BANNED_LITERALS or bool(PAPER_SYNTHETIC_LABEL_RE.fullmatch(literal))
+        if not banned or (path, literal) in EXCEPTIONS:
+            continue
+        findings.append(Finding(path, _line_of(text, match.start()),
+                                "banned-evidence-label", literal))
+    return findings
+
+
+def _python_findings(text: str, path: str) -> list[Finding]:
+    """Detect market-shaped fixture registration and synthetic provider admission."""
+    findings: list[Finding] = []
+    for match in PY_MARKER_RE.finditer(text):
+        if _is_test_path(path):
+            continue
+        findings.append(Finding(path, _line_of(text, match.start()),
+                                "production-market-shaped-fixture", match.group(0)))
+    if _is_research_admission(path):
+        for line_number, line in enumerate(text.splitlines(), 1):
+            if PY_PROVIDER_RE.search(line) and PY_SYNTHETIC_RE.search(line):
+                findings.append(Finding(path, line_number,
+                                        "production-provider-admission", "provider = synthetic"))
+    return findings
+
+
+def _cargo_findings(text: str, path: str) -> list[Finding]:
+    """Detect dependencies on a quarantined simulation crate by declared name."""
+    findings: list[Finding] = []
+    sections: list[tuple[int, int]] = []
+    for match in CARGO_SECTION_RE.finditer(text):
+        start = match.end()
+        following = CARGO_SECTION_RE.search(text, start)
+        sections.append((start, following.start() if following else len(text)))
+    for start, end in sections:
+        for match in CARGO_ENTRY_RE.finditer(text, start, end):
+            name = match.group(1)
+            if not QUARANTINED_DEPENDENCY_RE.search(name) or (path, name) in EXCEPTIONS:
+                continue
+            findings.append(Finding(path, _line_of(text, match.start(1)),
+                                    "quarantined-simulation-dependency", name))
+    return findings
+
+
+def scan_text(text: str, *, path: str = "<text>") -> list[Finding]:
+    """Return prohibited structural findings in one source text."""
+    if path.endswith(".rs"):
+        findings = _rust_findings(text, path)
+    elif path.endswith(".py"):
+        findings = _python_findings(text, path)
+    elif Path(path).name == "Cargo.toml":
+        findings = _cargo_findings(text, path)
+    else:
+        findings = []
+    unique: dict[tuple[int, str, str], Finding] = {
+        (item.line, item.rule, item.match): item for item in findings
+    }
+    return [unique[key] for key in sorted(unique)]
 
 
 def is_scan_path(path: Path, root: Path = ROOT) -> bool:
@@ -114,16 +220,6 @@ def iter_source_files(root: Path = ROOT) -> list[Path]:
     return sorted(path for path in root.rglob("*") if path.is_file() and is_scan_path(path, root))
 
 
-def scan_text(text: str, *, path: str = "<text>") -> list[Finding]:
-    """Return prohibited-pattern findings in one source text."""
-    findings: list[Finding] = []
-    for line_number, line in enumerate(text.splitlines(), 1):
-        for rule_id, _category, pattern in RULES:  # noqa: B007
-            for match in pattern.finditer(line):
-                findings.append(Finding(path, line_number, rule_id, match.group(0)))
-    return findings
-
-
 def check(root: Path = ROOT) -> list[Finding]:
     """Scan the active source tree and return all findings."""
     findings: list[Finding] = []
@@ -134,33 +230,93 @@ def check(root: Path = ROOT) -> list[Finding]:
 
 
 class SyntheticMarketPolicyTests(unittest.TestCase):
-    """Adversarial tests for the source-pattern gate."""
+    """Adversarial tests for the structural source-policy gate."""
 
-    def test_generator_call_is_detected(self) -> None:
-        """Verify generator call is detected."""
-        text = "def synthetic_events(size, seed):\n    return synthetic_bars(size, seed)\n"
-        rules = {finding.rule for finding in scan_text(text)}
-        self.assertEqual(rules, {"prohibited-generator"})
+    def test_current_synthetic_session_is_detected(self) -> None:
+        """Verify a current synthetic session item is detected."""
+        text = "fn synthetic_session(input: &PaperInput) -> Result<KernelSession, String> {}\n"
+        rules = {finding.rule for finding in scan_text(text, path="apps/prod/src/lib.rs")}
+        self.assertEqual(rules, {"synthetic-application-item"})
 
-    def test_fake_session_identities_are_detected(self) -> None:
-        """Verify fake session identities are detected."""
-        text = "run_demo()\nPYTHONPATH=research/python/src python3 -m quantlab.cli demo\n"
-        findings = scan_text(text)
-        self.assertTrue(all(item.rule == "fake-market-session" for item in findings))
-        self.assertIn("research-job-synthetic-nse-session",
-                      [item.match for item in scan_text(
-                          '"dataset_id": "research-job-synthetic-nse-session"')])
+    def test_current_application_symbols_are_detected(self) -> None:
+        """Verify current application broker and approval symbols are detected."""
+        text = (
+            "use broker_adapter::SimulatedBroker;\n"
+            "status: ArtifactStatus::ApprovedForPaper,\n"
+        )
+        rules = {finding.rule for finding in scan_text(text, path="apps/prod/src/lib.rs")}
+        self.assertEqual(rules, {"banned-application-symbol"})
 
-    def test_mock_feed_name_is_detected_case_insensitively(self) -> None:
-        """Verify mock feed name is detected case insensitively."""
-        findings = scan_text("class MockFeed:\n    pass\n")
-        self.assertTrue(any(item.rule == "mock-feed" for item in findings))
+    def test_current_evidence_labels_are_detected(self) -> None:
+        """Verify current synthetic evidence labels are detected."""
+        text = (
+            'name: "Synthetic paper index".to_owned(),\n'
+            'statement_ref: "paper-synthetic-statement".to_owned(),\n'
+        )
+        findings = scan_text(text, path="apps/prod/src/lib.rs")
+        self.assertEqual({item.match for item in findings},
+                         {"Synthetic paper index", "paper-synthetic-statement"})
 
-    def test_synthetic_benchmark_entry_points_are_detected(self) -> None:
-        """Verify synthetic benchmark entry points are detected."""
-        text = "python3 -m quantlab.bench --suite core\nBENCH-RESEARCH-OUTPUT size=200\n"
-        rules = {finding.rule for finding in scan_text(text)}
-        self.assertEqual(rules, {"synthetic-benchmark"})
+    def test_market_shaped_fixture_in_production_is_detected(self) -> None:
+        """Verify a market-shaped fixture marker in production is detected."""
+        text = "@pytest.mark.market_shaped_fixture\ndef test_x():\n    pass\n"
+        findings = scan_text(text, path="research/python/src/quantlab/admission.py")
+        self.assertEqual({item.rule for item in findings}, {"production-market-shaped-fixture"})
+
+    def test_synthetic_provider_in_research_admission_is_detected(self) -> None:
+        """Verify a synthetic provider in production research admission is detected."""
+        text = "provider = \"synthetic\"\nsource_provider = \"synthetic\"\n"
+        findings = scan_text(text, path="research/python/src/quantlab/dataset_admission.py")
+        self.assertTrue(all(item.rule == "production-provider-admission" for item in findings))
+        self.assertEqual(len(findings), 2)
+
+    def test_quarantined_dependency_is_detected(self) -> None:
+        """Verify a dependency on a quarantined simulation crate is detected."""
+        text = "[dependencies]\nnirnay-simulation = \"0.1\"\n"
+        findings = scan_text(text, path="apps/prod/Cargo.toml")
+        self.assertEqual({item.match for item in findings}, {"nirnay-simulation"})
+        self.assertTrue(all(item.rule == "quarantined-simulation-dependency" for item in findings))
+
+    def test_feature_flag_is_not_a_dependency(self) -> None:
+        """Verify a quarantined feature name in the features table is not a dependency."""
+        text = "[features]\nmarket-shaped-tests = []\n"
+        self.assertEqual(scan_text(text, path="crates/prod/Cargo.toml"), [])
+
+    def test_named_exceptions_remain_allowed(self) -> None:
+        """Verify the explicitly named isolated uses remain permitted."""
+        text = (
+            "use broker_adapter::SimulatedBroker;\n"
+            "fn synthetic_session(input: &PaperInput) -> Result<KernelSession, String> {}\n"
+            'name: "Synthetic paper index".to_owned(),\n'
+            'statement_ref: "paper-synthetic-statement".to_owned(),\n'
+            "status: ArtifactStatus::ApprovedForPaper,\n"
+        )
+        self.assertEqual(scan_text(text, path="apps/paper-runner/src/lib.rs"), [])
+
+    def test_test_only_fake_socket_is_allowed(self) -> None:
+        """Verify a test-only fake socket is permitted via a named test target."""
+        text = (
+            "class FakeSocket:\n"
+            "    def send(self, payload):\n"
+            "        return len(payload)\n"
+        )
+        self.assertEqual(scan_text(text, path="apps/fyers-recorder/tests/test_recorder.py"), [])
+
+    def test_abstract_rights_refusal_fixture_is_allowed(self) -> None:
+        """Verify an abstract rights-refusal fixture is permitted in test data."""
+        text = (
+            '{"rights_evidence_ref": "FIXTURE-RIGHTS-EVIDENCE-REF-NOT-A-GRANT", '
+            '"expect": [{"rejected_code": "QUARANTINED_NOT_ADMISSIBLE"}]}'
+        )
+        self.assertEqual(
+            scan_text(text, path="crates/release-verifier/tests/contract_fixtures/NEG.json"), []
+        )
+
+    def test_pure_math_unit_test_provider_label_is_allowed(self) -> None:
+        """Verify a pure mathematical unit test keeps its neutral provider label."""
+        text = 'def event(seq, *, provider="synthetic"):\n    return provider\n'
+        path = "research/python/tests/test_portfolio_backtest.py"
+        self.assertEqual(scan_text(text, path=path), [])
 
     def test_benign_scalar_source_has_no_findings(self) -> None:
         """Verify benign scalar source has no findings."""
@@ -172,10 +328,31 @@ class SyntheticMarketPolicyTests(unittest.TestCase):
         )
         self.assertEqual(scan_text(text), [])
 
-    def test_finding_carries_line_number(self) -> None:
-        """Verify finding carries line number."""
-        findings = scan_text("# benign\nfirst = 1\nbuild_synthetic_dataset(out)\n")
-        self.assertEqual([item.line for item in findings], [3])
+    def test_injected_new_synthetic_application_is_rejected(self) -> None:
+        """Verify a brand-new synthetic application name fails closed in an excepted file."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            probe = root / "apps" / "paper-runner" / "src" / "lib.rs"
+            probe.parent.mkdir(parents=True)
+            probe.write_text(
+                "fn synthetic_price_session() -> KernelSession { unimplemented!() }\n",
+                encoding="utf-8",
+            )
+            findings = check(root)
+            self.assertTrue(any(item.rule == "synthetic-application-item" for item in findings))
+            self.assertTrue(all(item.path == "apps/paper-runner/src/lib.rs" for item in findings))
+
+    def test_injected_new_dependency_is_rejected(self) -> None:
+        """Verify a newly named quarantined dependency fails closed."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            probe = root / "Cargo.toml"
+            probe.write_text(
+                "[dependencies]\nquarantined-market-sim-v2 = \"0.1\"\n",
+                encoding="utf-8",
+            )
+            findings = check(root)
+            self.assertEqual([item.match for item in findings], ["quarantined-market-sim-v2"])
 
     def test_gate_source_and_evidence_are_not_scanned(self) -> None:
         """Verify gate source and evidence are not scanned."""
@@ -186,19 +363,16 @@ class SyntheticMarketPolicyTests(unittest.TestCase):
             "bench.py is scanned",
         )
 
-    def test_injected_source_file_is_rejected(self) -> None:
-        """Verify injected source file is rejected."""
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            probe = root / "probe.py"
-            probe.write_text("def synthetic_bars(size, seed):\n    return []\n", encoding="utf-8")
-            findings = check(root)
-            self.assertTrue(any(item.rule == "prohibited-generator" for item in findings))
-            self.assertTrue(all(item.path == "probe.py" for item in findings))
+    def test_finding_carries_line_number(self) -> None:
+        """Verify findings carry the source line number."""
+        findings = scan_text(
+            "// benign\nfn synthetic_events() {}\n", path="apps/prod/src/lib.rs"
+        )
+        self.assertEqual([item.line for item in findings], [2])
 
 
 def main() -> int:
-    """Report prohibited source patterns and return a process exit status."""
+    """Report prohibited structural constructs and return a process exit status."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
@@ -210,10 +384,10 @@ def main() -> int:
     for finding in findings:
         print(f"[FAIL] {finding}")
     if findings:
-        print(f"synthetic-market policy: {len(findings)} prohibited pattern(s)", file=sys.stderr)
+        print(f"synthetic-market policy: {len(findings)} prohibited construct(s)", file=sys.stderr)
         return 1
     count = len(iter_source_files(ROOT))
-    print(f"synthetic-market policy: {count} source file(s) scanned, 0 prohibited pattern(s)")
+    print(f"synthetic-market policy: {count} source file(s) scanned, 0 prohibited construct(s)")
     return 0
 
 

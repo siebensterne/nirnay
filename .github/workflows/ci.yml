@@ -162,7 +162,11 @@ jobs:
       # The Parquet round-trip test consumed market-shaped synthetic events and
       # was withdrawn under the 2026-11-23 test-policy record. Do not restore it
       # without an owner decision. PyArrow availability remains checked above.
-      - name: Research and repository tests
+      # Under D11, pytest.ini deselects every market_shaped_fixture test from
+      # this required job. Retired fixtures stay detectable but are not CI
+      # evidence; scripts/test_d11_market_shaped_boundary.py fails closed if
+      # that deselection is removed.
+      - name: Research and repository tests (D11 market-shaped fixtures deselected)
         run: python -m pytest -q research/python/tests scripts
       - name: Compile Python sources
         run: python -m compileall -q research/python scripts ops
@@ -176,7 +180,7 @@ jobs:
         run: python scripts/check_repo.py check
       - name: Style gate integrity
         run: python3 scripts/check_style_gate.py
-      - name: D11 synthetic-market source policy
+      - name: D11 structural synthetic boundary policy
         run: |
           python3 scripts/check_synthetic_market_policy.py --self-test
           python3 scripts/check_synthetic_market_policy.py
