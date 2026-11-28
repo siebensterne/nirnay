@@ -9,9 +9,14 @@ application still carried synthetic market identities.
 
 This gate inspects structure for the named current identifiers and for the
 injected patterns exercised by its self-test: Rust item names containing
-``synthetic``, the named application symbols, evidence-label literals, provider
-admission in research admission modules, market-shaped fixture registration
-outside test targets, and quarantined names in plain Cargo dependency entries.
+``synthetic``, Rust type aliases resolving to a synthetic type, the named
+application symbols, evidence-label literals, provider admission in research
+admission modules, market-shaped fixture registration outside test targets, and
+quarantined names in Cargo dependency entries including single-line aliases and
+target-specific dependency tables. Rust comments are excluded before scanning,
+so documentation mentioning a quarantined name is not a finding. A multi-line
+alias table is outside this single-line regex coverage; the resolved metadata
+gate in ``scripts/check_cargo_graph.py`` covers it.
 
 Banned identifiers and literals are permitted only inside the explicit D11
 boundary: the top-level ``simulation/`` quarantine prefix, or a ``*/tests/*``
@@ -20,10 +25,13 @@ an exact (path, symbol) ``EXCEPTIONS`` entry. Dependencies on a quarantined
 crate are rejected in every Cargo manifest, so no production target can acquire
 one through another manifest.
 
-This is not a general semantic analyser. It cannot prove that an arbitrary,
-unrecognised symbol carries no synthetic market semantics; the self-tests named
-``test_*_is_*limited`` and ``test_dependency_rule_ignores_table_form`` state
-the known coverage limits explicitly.
+This gate is a FAST SUPPLEMENTARY GUARD, not a semantic analyser and not a
+build-graph proof. It matches named identifiers and shapes in text; it cannot
+prove that an arbitrary, unrecognised symbol carries no synthetic market
+semantics, and it cannot see what Cargo resolves. The resolved-graph control is
+``scripts/check_cargo_graph.py``. The self-tests named ``test_*_is_*limited``
+and ``test_dependency_rule_ignores_table_form`` state the known coverage limits
+explicitly.
 
 The gate is binding through ``make check-static`` and ``make check``. Run
 ``--self-test`` for the adversarial injection tests and the limit tests.
@@ -76,15 +84,25 @@ BANNED_RUST_SYMBOLS = frozenset({"SimulatedBroker", "ApprovedForPaper"})
 PY_MARKER_RE = re.compile(r"@pytest\.mark\.market_shaped_fixture\b")
 PY_PROVIDER_RE = re.compile(r"\b(?:source_)?provider\b")
 PY_SYNTHETIC_RE = re.compile(r"\bsynthetic\b")
+# Target-specific tables (``[target.'cfg(...)'.dependencies]``) are dependency
+# sections too; a quarantined edge hidden behind a cfg is still a finding.
 CARGO_SECTION_RE = re.compile(
-    r"^\s*\[(?:dev-|build-)?dependencies(?:\.[^\]]+)?\]\s*$", re.MULTILINE
+    r"^\s*\[(?:target\.[^\]]+\.)?(?:dev-|build-)?dependencies(?:\.[^\]]+)?\]\s*$",
+    re.MULTILINE,
 )
 # Coverage limit 3: only inline ``name = ...`` entries are treated as declared
 # dependencies. A dependency expressed as a ``[dependencies.<name>]`` table is
 # not recognised; see test_dependency_rule_ignores_table_form.
 CARGO_ENTRY_RE = re.compile(r"^\s*([A-Za-z0-9_-]+)\s*=", re.MULTILINE)
+# An alias hides the real package behind a neutral key:
+# ``sim = { package = "paper-runner", path = "..." }``.
+CARGO_PACKAGE_ALIAS_RE = re.compile(r"\bpackage\s*=\s*[\"']([^\"']+)[\"']")
+RUST_TYPE_ALIAS_RE = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?type\s+([A-Za-z_]\w*)\s*=\s*([^;]+);", re.MULTILINE
+)
 QUARANTINED_DEPENDENCY_RE = re.compile(
-    r"synthetic|simulation|market[-_]shaped|(?:^|[-_])sim(?:[-_]|$)", re.IGNORECASE
+    r"synthetic|simulation|market[-_]shaped|paper[-_]runner|(?:^|[-_])sim(?:[-_]|$)",
+    re.IGNORECASE,
 )
 
 # Exact (path, symbol) inventory of the quarantined simulation harness. The
@@ -140,6 +158,72 @@ def _line_of(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
 
 
+def _skip_rust_string(text: str, index: int) -> int:
+    """Return the index just past a Rust string literal beginning at index."""
+    if text[index] == "r":
+        cursor = index + 1
+        hashes = 0
+        while cursor < len(text) and text[cursor] == "#":
+            hashes += 1
+            cursor += 1
+        if cursor >= len(text) or text[cursor] != '"':
+            return index + 1
+        terminator = '"' + "#" * hashes
+        end = text.find(terminator, cursor + 1)
+        return len(text) if end < 0 else end + len(terminator)
+    cursor = index + 1
+    while cursor < len(text):
+        if text[cursor] == "\\":
+            cursor += 2
+            continue
+        if text[cursor] == '"':
+            return cursor + 1
+        cursor += 1
+    return len(text)
+
+
+def _strip_rust_comments(text: str) -> str:
+    """Blank Rust comments while preserving offsets, newlines and strings."""
+    chars = list(text)
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == '"' or (
+            char == "r" and re.match(r'r#*"', text[index:])
+        ):
+            index = _skip_rust_string(text, index)
+            continue
+        if text.startswith("//", index):
+            while index < len(text) and text[index] != "\n":
+                chars[index] = " "
+                index += 1
+            continue
+        if text.startswith("/*", index):
+            depth = 1
+            chars[index] = " "
+            chars[index + 1] = " "
+            index += 2
+            while index < len(text) and depth:
+                if text.startswith("/*", index):
+                    depth += 1
+                    chars[index] = " "
+                    chars[index + 1] = " "
+                    index += 2
+                    continue
+                if text.startswith("*/", index):
+                    depth -= 1
+                    chars[index] = " "
+                    chars[index + 1] = " "
+                    index += 2
+                    continue
+                if text[index] != "\n":
+                    chars[index] = " "
+                index += 1
+            continue
+        index += 1
+    return "".join(chars)
+
+
 def _in_simulation_quarantine(path: str) -> bool:
     """Report whether a path sits under the explicit D11 simulation prefix."""
     parts = PurePosixPath(path).parts
@@ -176,8 +260,21 @@ def _is_research_admission(path: str) -> bool:
 
 
 def _rust_findings(text: str, path: str) -> list[Finding]:
-    """Detect banned Rust item shapes, path symbols and evidence labels."""
+    """Detect banned Rust item shapes, symbols, aliases and evidence labels."""
     findings: list[Finding] = []
+    text = _strip_rust_comments(text)
+    for match in RUST_TYPE_ALIAS_RE.finditer(text):
+        alias = match.group(1)
+        right_hand_side = match.group(2)
+        banned = [symbol for symbol in BANNED_RUST_SYMBOLS if symbol in right_hand_side]
+        if not banned and not RUST_SYNTHETIC_SHAPE_RE.search(right_hand_side):
+            continue
+        permitted_symbol = banned[0] if banned else alias
+        if _banned_shape_permitted(path, permitted_symbol):
+            continue
+        findings.append(Finding(path, _line_of(text, match.start(1)),
+                                "synthetic-type-alias",
+                                f"{alias} = {right_hand_side.strip()}"))
     for match in RUST_ITEM_RE.finditer(text):
         symbol = match.group(1)
         if not RUST_SYNTHETIC_SHAPE_RE.search(symbol) and symbol not in BANNED_RUST_SYMBOLS:
@@ -229,10 +326,17 @@ def _cargo_findings(text: str, path: str) -> list[Finding]:
     for start, end in sections:
         for match in CARGO_ENTRY_RE.finditer(text, start, end):
             name = match.group(1)
-            if not QUARANTINED_DEPENDENCY_RE.search(name) or (path, name) in EXCEPTIONS:
+            line_end = text.find("\n", match.end(), end)
+            if line_end < 0:
+                line_end = end
+            alias = CARGO_PACKAGE_ALIAS_RE.search(text, match.end(), line_end)
+            declared = alias.group(1) if alias else name
+            if not QUARANTINED_DEPENDENCY_RE.search(declared):
+                continue
+            if (path, declared) in EXCEPTIONS:
                 continue
             findings.append(Finding(path, _line_of(text, match.start(1)),
-                                    "quarantined-simulation-dependency", name))
+                                    "quarantined-simulation-dependency", declared))
     return findings
 
 
@@ -331,6 +435,74 @@ class SyntheticMarketPolicyTests(unittest.TestCase):
         """Verify a quarantined feature name in the features table is not a dependency."""
         text = "[features]\nmarket-shaped-tests = []\n"
         self.assertEqual(scan_text(text, path="crates/prod/Cargo.toml"), [])
+
+    def test_aliased_cargo_dependency_is_detected(self) -> None:
+        """Verify a neutral key aliasing the simulator package fails closed."""
+        text = (
+            "[dependencies]\n"
+            'sim = { package = "paper-runner", path = "../../simulation/paper-runner" }\n'
+        )
+        findings = scan_text(text, path="apps/prod/Cargo.toml")
+        self.assertEqual([item.match for item in findings], ["paper-runner"])
+        self.assertTrue(all(item.rule == "quarantined-simulation-dependency"
+                            for item in findings))
+
+    def test_multiline_alias_table_is_metadata_gate_scope(self) -> None:
+        """Verify the source scanner does not overclaim multi-line alias coverage.
+
+        The alias detector is a single-line regex: a ``package = "paper-runner"``
+        key on a different line from the dependency key is not associated with
+        it here. That shape is a documented coverage limit of this fast guard;
+        the resolved metadata gate in scripts/check_cargo_graph.py detects it.
+        """
+        text = (
+            "[dependencies]\n"
+            "renamed = {\n"
+            '    package = "paper-runner",\n'
+            '    path = "../../simulation/paper-runner",\n'
+            "}\n"
+        )
+        self.assertEqual(scan_text(text, path="apps/prod/Cargo.toml"), [])
+
+    def test_target_specific_cargo_dependency_is_detected(self) -> None:
+        """Verify a target-specific dependency table cannot hide the simulator."""
+        text = (
+            "[target.'cfg(target_os = \"linux\")'.dependencies]\n"
+            "nirnay-simulation = { version = \"0.1\" }\n"
+        )
+        findings = scan_text(text, path="apps/prod/Cargo.toml")
+        self.assertEqual([item.match for item in findings], ["nirnay-simulation"])
+        self.assertTrue(all(item.rule == "quarantined-simulation-dependency"
+                            for item in findings))
+
+    def test_rust_type_alias_to_synthetic_type_is_detected(self) -> None:
+        """Verify a type alias whose right side names a synthetic type fails closed."""
+        text = "type Handle = SimulatedBroker;\ntype Session = SyntheticMarketSession;\n"
+        findings = scan_text(text, path="apps/prod/src/lib.rs")
+        self.assertEqual(
+            {item.rule for item in findings},
+            {"synthetic-type-alias", "banned-application-symbol"},
+        )
+        self.assertTrue(any(item.match.startswith("Handle = ") for item in findings))
+
+    def test_rust_comments_are_not_findings(self) -> None:
+        """Verify documentation naming banned shapes does not create findings."""
+        text = (
+            "//! `SimulatedBroker` is gated out of the default build.\n"
+            "/*\n"
+            "fn synthetic_session() {}\n"
+            'let label = "paper-synthetic-statement";\n'
+            "*/\n"
+            'let url = "http://example.test"; // benign trailing comment\n'
+        )
+        self.assertEqual(scan_text(text, path="apps/prod/src/lib.rs"), [])
+
+    def test_type_alias_inside_simulation_boundary_is_allowed(self) -> None:
+        """Verify a type alias naming the simulator stays legal under simulation/."""
+        text = "type Handle = SimulatedBroker;\n"
+        self.assertEqual(
+            scan_text(text, path="simulation/paper-runner/src/lib.rs"), []
+        )
 
     def test_named_exceptions_remain_allowed(self) -> None:
         """Verify the explicitly named isolated uses remain permitted."""

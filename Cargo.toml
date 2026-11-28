@@ -10,7 +10,10 @@ members = [
     "apps/upstox-tools",
     "apps/fundamental-tools",
     "apps/fyers-importer",
-    "simulation/paper-runner",
+    # `"simulation/paper-runner"` is deliberately NOT a member here. It owns
+    # its own Cargo workspace so its `market-shaped-tests` feature cannot be
+    # unified into any production workspace or release build. The literal path
+    # is retained only for the quarantine boundary assertion.
     "apps/kdb-lab",
     "xtask",
 ]
@@ -35,7 +38,8 @@ risk-authority = { path = "crates/risk-authority", version = "0.1.0" }
 authoritative-oms = { path = "crates/authoritative-oms", version = "0.1.0" }
 broker-adapter = { path = "crates/broker-adapter", version = "0.1.0" }
 ops-runtime = { path = "crates/ops-runtime", version = "0.1.0" }
-paper-runner = { path = "simulation/paper-runner", version = "0.1.0" }
+# No `paper-runner` entry: the quarantined crate is not a production
+# workspace dependency, so no member can pull its simulator into a build.
 market-book = { path = "crates/market-book", version = "0.1.0" }
 market-types = { path = "crates/market-types", version = "0.1.0" }
 upstox-feed-proto = { path = "crates/upstox-feed-proto", version = "0.1.0" }

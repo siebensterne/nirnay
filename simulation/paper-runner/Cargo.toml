@@ -1,3 +1,61 @@
+# SIMULATION ONLY: independent Cargo workspace.
+#
+# This directory is deliberately NOT a member of the root Nirnay workspace.
+# The root workspace builds production artifacts; keeping this crate in a
+# separate workspace prevents Cargo feature unification from activating
+# `broker-adapter/market-shaped-tests` in those production graphs. Only this
+# simulation workspace enables that feature, through the explicit dependency
+# below. The production crate identity stays `paper-runner` because the
+# architecture layer registry outside this crate still names that package.
+[workspace]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.99"
+publish = false
+
+[workspace.dependencies]
+# Required production crates, reached by path across the workspace boundary.
+# These crates keep inheriting edition/lints from the ROOT workspace; Cargo
+# resolves each path dependency against its own workspace root.
+account-journal = { path = "../../crates/account-journal", version = "0.1.0" }
+authoritative-oms = { path = "../../crates/authoritative-oms", version = "0.1.0" }
+broker-adapter = { path = "../../crates/broker-adapter", version = "0.1.0" }
+market-event = { path = "../../crates/market-event", version = "0.1.0" }
+market-kernel = { path = "../../crates/market-kernel", version = "0.1.0" }
+ops-runtime = { path = "../../crates/ops-runtime", version = "0.1.0" }
+paper-engine = { path = "../../crates/paper-engine", version = "0.1.0" }
+risk-authority = { path = "../../crates/risk-authority", version = "0.1.0" }
+risk-engine = { path = "../../crates/risk-engine", version = "0.1.0" }
+strategy-runtime = { path = "../../crates/strategy-runtime", version = "0.1.0" }
+trading-core = { path = "../../crates/trading-core", version = "0.1.0" }
+
+# External dependencies are declared locally; no new external dependency is
+# introduced and the versions match the root workspace single-version policy.
+serde = "1"
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = "deny"
+
+[workspace.lints.clippy]
+all = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+redundant_else = "deny"
+needless_raw_string_hashes = "deny"
+
 [package]
 name = "paper-runner"
 version = "0.1.0"
@@ -20,7 +78,7 @@ path = "src/bin/paper_run.rs"
 
 [features]
 # Opt-in only: market-shaped test source and gated integration targets.
-# Never enabled by default or by any gate command. See the test-policy record.
+# Never enabled by default or by any production gate command.
 market-shaped-tests = []
 
 [dependencies]
@@ -51,9 +109,8 @@ name = "certification"
 path = "tests/certification.rs"
 
 # Neutral, std-workload benchmark of real production components. The source
-# lives in the workspace-level benches/ directory. One existing workspace
-# dev-dependency (`paper-engine`) is added to link the real engine; no new
-# external dependency is introduced.
+# lives in the workspace-level benches/ directory. It remains a simulation
+# workspace target; CI compiles it explicitly from this manifest.
 [[bench]]
 name = "production_components"
 path = "../../benches/production_components.rs"
