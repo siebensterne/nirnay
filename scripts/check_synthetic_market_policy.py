@@ -1,22 +1,27 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Fail-closed structural gate for the D11 retired synthetic boundary.
+"""Structural gate for the D11 retired synthetic boundary.
 
 D11 retired synthetic market generators, fake market sessions and market-shaped
 fixtures from the active research-to-paper path. The historical name table in
 this gate named generators that no longer exist, so it passed while the current
-application still carried synthetic market identities. A name-only gate cannot
-hold a boundary whose whole point is that new names are invented.
+application still carried synthetic market identities.
 
-This gate therefore inspects structure: Rust item definitions and path symbols,
-evidence-label string literals, Python provider admission, pytest fixture
-registration and Cargo dependency declarations. Every legitimate remaining use
-is permitted only through ``EXCEPTIONS``, keyed by exact file and exact symbol.
-Anything outside that list fails, including a symbol this gate has never seen.
+This gate inspects structure for the named current identifiers and for the
+injected patterns exercised by its self-test: Rust item names containing
+``synthetic``, the named application symbols, evidence-label literals, provider
+admission in research admission modules, market-shaped fixture registration
+outside test targets, and quarantined names in plain Cargo dependency entries.
+Legitimate uses are permitted only through ``EXCEPTIONS``, keyed by exact file
+and exact symbol.
+
+This is not a general semantic analyser. It cannot prove that an arbitrary,
+unrecognised symbol carries no synthetic market semantics; the self-tests named
+``test_*_is_*limited`` and ``test_dependency_rule_ignores_table_form`` state
+the known coverage limits explicitly.
 
 The gate is binding through ``make check-static`` and ``make check``. Run
-``--self-test`` for adversarial tests that inject new production applications,
-new quarantined dependencies and the legitimate isolated exceptions.
+``--self-test`` for the adversarial injection tests and the limit tests.
 """
 from __future__ import annotations
 
@@ -48,6 +53,9 @@ RUST_ITEM_RE = re.compile(
     r"(?:fn|struct|enum|union|const|static|type)\s+([A-Za-z_]\w*)\b",
     re.MULTILINE,
 )
+# Coverage limit 1: this matches only the identifiers named in
+# BANNED_RUST_SYMBOLS below. An arbitrary new symbol with no recognised shape
+# is not rejected; see test_symbol_rule_is_name_limited.
 RUST_SYMBOL_RE = re.compile(r"\b[A-Z][A-Za-z0-9_]*\b")
 RUST_STRING_RE = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"')
 RUST_SYNTHETIC_SHAPE_RE = re.compile(r"synthetic", re.IGNORECASE)
@@ -60,6 +68,9 @@ PY_SYNTHETIC_RE = re.compile(r"\bsynthetic\b")
 CARGO_SECTION_RE = re.compile(
     r"^\s*\[(?:dev-|build-)?dependencies(?:\.[^\]]+)?\]\s*$", re.MULTILINE
 )
+# Coverage limit 3: only inline ``name = ...`` entries are treated as declared
+# dependencies. A dependency expressed as a ``[dependencies.<name>]`` table is
+# not recognised; see test_dependency_rule_ignores_table_form.
 CARGO_ENTRY_RE = re.compile(r"^\s*([A-Za-z0-9_-]+)\s*=", re.MULTILINE)
 QUARANTINED_DEPENDENCY_RE = re.compile(
     r"synthetic|simulation|market[-_]shaped|(?:^|[-_])sim(?:[-_]|$)", re.IGNORECASE
@@ -120,6 +131,9 @@ def _is_test_path(path: str) -> bool:
     return "tests" in parts or name.startswith("test_") or name.endswith("_test.py")
 
 
+# Coverage limit 2: provider-admission scanning is restricted to production
+# research admission modules. Provenance labels elsewhere are out of scope;
+# see test_provider_admission_is_path_limited.
 def _is_research_admission(path: str) -> bool:
     """Report whether a Python path is production research admission code."""
     return path.startswith("research/python/src/") and "admission" in path
@@ -327,6 +341,21 @@ class SyntheticMarketPolicyTests(unittest.TestCase):
             "    return values[0]\n"
         )
         self.assertEqual(scan_text(text), [])
+
+    def test_symbol_rule_is_name_limited(self) -> None:
+        """Verify the symbol rule is name-limited, not a semantic analyser."""
+        text = "fn fabricated_market_session() -> KernelSession { unimplemented!() }\n"
+        self.assertEqual(scan_text(text, path="apps/prod/src/lib.rs"), [])
+
+    def test_provider_admission_is_path_limited(self) -> None:
+        """Verify provider-admission detection is limited to admission modules."""
+        text = 'provider = "synthetic"\n'
+        self.assertEqual(scan_text(text, path="research/python/src/quantlab/market.py"), [])
+
+    def test_dependency_rule_ignores_table_form(self) -> None:
+        """Verify a [dependencies.<name>] table is not parsed as a dependency."""
+        text = '[dependencies.quarantined-sim]\nversion = "0.1"\n'
+        self.assertEqual(scan_text(text, path="apps/prod/Cargo.toml"), [])
 
     def test_injected_new_synthetic_application_is_rejected(self) -> None:
         """Verify a brand-new synthetic application name fails closed in an excepted file."""
