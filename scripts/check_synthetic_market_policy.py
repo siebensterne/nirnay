@@ -12,8 +12,13 @@ injected patterns exercised by its self-test: Rust item names containing
 ``synthetic``, the named application symbols, evidence-label literals, provider
 admission in research admission modules, market-shaped fixture registration
 outside test targets, and quarantined names in plain Cargo dependency entries.
-Legitimate uses are permitted only through ``EXCEPTIONS``, keyed by exact file
-and exact symbol.
+
+Banned identifiers and literals are permitted only inside the explicit D11
+boundary: the top-level ``simulation/`` quarantine prefix, or a ``*/tests/*``
+test target. Production source targets may permit a banned shape only through
+an exact (path, symbol) ``EXCEPTIONS`` entry. Dependencies on a quarantined
+crate are rejected in every Cargo manifest, so no production target can acquire
+one through another manifest.
 
 This is not a general semantic analyser. It cannot prove that an arbitrary,
 unrecognised symbol carries no synthetic market semantics; the self-tests named
@@ -31,7 +36,7 @@ import sys
 import tempfile
 import unittest
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
 SELF_REL = Path(__file__).resolve().relative_to(ROOT).as_posix()
@@ -45,6 +50,12 @@ SCAN_SUFFIXES = frozenset(
      ".hpp", ".yml", ".yaml", ".toml", ".ini", ".json", ".proto"}
 )
 SCAN_NAMES = frozenset({"Makefile", "Dockerfile"})
+
+# The explicit D11 simulation boundary. The top-level ``simulation/`` prefix is
+# quarantined by architecture: it carries no production claim, no durable
+# authority and no live adapter. Synthetic market shapes are legitimate there
+# and in ``*/tests/*`` targets, and nowhere in the production application tree.
+SIMULATION_PREFIX = "simulation"
 
 # Structural detectors. Each detector recognises a *shape*, not a historical
 # inventory of retired names, so a newly invented application symbol is caught.
@@ -76,28 +87,33 @@ QUARANTINED_DEPENDENCY_RE = re.compile(
     r"synthetic|simulation|market[-_]shaped|(?:^|[-_])sim(?:[-_]|$)", re.IGNORECASE
 )
 
-# The *only* permitted occurrences of a banned shape. An exception is keyed to
-# one file and one exact symbol: a new synthetic name in an excepted file is
-# still rejected. Each entry names the isolation that makes it legitimate.
+# Exact (path, symbol) inventory of the quarantined simulation harness. The
+# simulation/ prefix is itself the explicit D11 boundary, so these entries
+# document the inventory rather than widen the permission: a new synthetic name
+# in a production source file is still rejected even when that file already has
+# an entry here. Each entry names the isolation that makes it legitimate.
 EXCEPTIONS: frozenset[tuple[str, str]] = frozenset({
-    # apps/paper-runner is an explicitly labelled ephemeral paper harness. It
+    # simulation/paper-runner is the quarantined ephemeral paper harness. It
     # carries no production claim, no durable authority and no live adapter.
-    ("apps/paper-runner/src/lib.rs", "synthetic_session"),
+    ("simulation/paper-runner/src/lib.rs", "synthetic_session"),
     (
-        "apps/paper-runner/src/lib.rs",
+        "simulation/paper-runner/src/lib.rs",
         "synthetic_control_release_is_not_another_authoritys_authorization",
     ),
-    ("apps/paper-runner/src/lib.rs", "SimulatedBroker"),
-    ("apps/paper-runner/src/lib.rs", "ApprovedForPaper"),
-    ("apps/paper-runner/src/lib.rs", "paper-synthetic-statement"),
-    ("apps/paper-runner/src/lib.rs", "paper-synthetic-operator"),
-    ("apps/paper-runner/src/lib.rs", "paper-synthetic-release"),
-    ("apps/paper-runner/src/lib.rs", "paper-synthetic-resolution"),
-    ("apps/paper-runner/src/lib.rs", "Synthetic paper index"),
+    ("simulation/paper-runner/src/lib.rs", "SimulatedBroker"),
+    ("simulation/paper-runner/src/lib.rs", "ApprovedForPaper"),
+    ("simulation/paper-runner/src/lib.rs", "paper-synthetic-statement"),
+    ("simulation/paper-runner/src/lib.rs", "paper-synthetic-operator"),
+    ("simulation/paper-runner/src/lib.rs", "paper-synthetic-release"),
+    ("simulation/paper-runner/src/lib.rs", "paper-synthetic-resolution"),
+    ("simulation/paper-runner/src/lib.rs", "Synthetic paper index"),
     # The in-process broker simulator and its target tests are isolated.
     ("crates/broker-adapter/src/lib.rs", "SimulatedBroker"),
     ("crates/broker-adapter/src/simulator.rs", "SimulatedBroker"),
     ("crates/broker-adapter/tests/contract.rs", "SimulatedBroker"),
+    # The static gate test names the simulator only to assert it is gated out
+    # of the default standalone production build.
+    ("crates/broker-adapter/tests/simulation_gate.rs", "SimulatedBroker"),
     # An abstract artifact status and a negative test that forges it to prove
     # refusal. Neither admits synthetic market data.
     ("crates/strategy-runtime/src/artifact.rs", "ApprovedForPaper"),
@@ -124,11 +140,31 @@ def _line_of(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
 
 
+def _in_simulation_quarantine(path: str) -> bool:
+    """Report whether a path sits under the explicit D11 simulation prefix."""
+    parts = PurePosixPath(path).parts
+    return bool(parts) and parts[0] == SIMULATION_PREFIX
+
+
+def _is_test_target(path: str) -> bool:
+    """Report whether a path is inside a ``*/tests/*`` target."""
+    return "tests" in PurePosixPath(path).parts
+
+
+def _banned_shape_permitted(path: str, symbol: str) -> bool:
+    """Report whether a banned shape is legitimate at this path under D11."""
+    return (
+        (path, symbol) in EXCEPTIONS
+        or _in_simulation_quarantine(path)
+        or _is_test_target(path)
+    )
+
+
 def _is_test_path(path: str) -> bool:
     """Report whether a Python path is a test target rather than production."""
     parts = Path(path).parts
     name = parts[-1] if parts else ""
-    return "tests" in parts or name.startswith("test_") or name.endswith("_test.py")
+    return _is_test_target(path) or name.startswith("test_") or name.endswith("_test.py")
 
 
 # Coverage limit 2: provider-admission scanning is restricted to production
@@ -146,20 +182,20 @@ def _rust_findings(text: str, path: str) -> list[Finding]:
         symbol = match.group(1)
         if not RUST_SYNTHETIC_SHAPE_RE.search(symbol) and symbol not in BANNED_RUST_SYMBOLS:
             continue
-        if (path, symbol) in EXCEPTIONS:
+        if _banned_shape_permitted(path, symbol):
             continue
         findings.append(Finding(path, _line_of(text, match.start(1)),
                                 "synthetic-application-item", symbol))
     for match in RUST_SYMBOL_RE.finditer(text):
         symbol = match.group(0)
-        if symbol not in BANNED_RUST_SYMBOLS or (path, symbol) in EXCEPTIONS:
+        if symbol not in BANNED_RUST_SYMBOLS or _banned_shape_permitted(path, symbol):
             continue
         findings.append(Finding(path, _line_of(text, match.start()),
                                 "banned-application-symbol", symbol))
     for match in RUST_STRING_RE.finditer(text):
         literal = match.group(1)
         banned = literal in BANNED_LITERALS or bool(PAPER_SYNTHETIC_LABEL_RE.fullmatch(literal))
-        if not banned or (path, literal) in EXCEPTIONS:
+        if not banned or _banned_shape_permitted(path, literal):
             continue
         findings.append(Finding(path, _line_of(text, match.start()),
                                 "banned-evidence-label", literal))
@@ -170,7 +206,7 @@ def _python_findings(text: str, path: str) -> list[Finding]:
     """Detect market-shaped fixture registration and synthetic provider admission."""
     findings: list[Finding] = []
     for match in PY_MARKER_RE.finditer(text):
-        if _is_test_path(path):
+        if _in_simulation_quarantine(path) or _is_test_path(path):
             continue
         findings.append(Finding(path, _line_of(text, match.start()),
                                 "production-market-shaped-fixture", match.group(0)))
@@ -305,7 +341,7 @@ class SyntheticMarketPolicyTests(unittest.TestCase):
             'statement_ref: "paper-synthetic-statement".to_owned(),\n'
             "status: ArtifactStatus::ApprovedForPaper,\n"
         )
-        self.assertEqual(scan_text(text, path="apps/paper-runner/src/lib.rs"), [])
+        self.assertEqual(scan_text(text, path="simulation/paper-runner/src/lib.rs"), [])
 
     def test_test_only_fake_socket_is_allowed(self) -> None:
         """Verify a test-only fake socket is permitted via a named test target."""
@@ -357,11 +393,66 @@ class SyntheticMarketPolicyTests(unittest.TestCase):
         text = '[dependencies.quarantined-sim]\nversion = "0.1"\n'
         self.assertEqual(scan_text(text, path="apps/prod/Cargo.toml"), [])
 
+    def test_current_quarantined_findings_are_allowed(self) -> None:
+        """Verify every current D11 quarantine finding is covered at its real path."""
+        cases = (
+            (
+                "simulation/paper-runner/src/lib.rs",
+                "use broker_adapter::SimulatedBroker;\n"
+                'name: "Synthetic paper index".to_owned(),\n'
+                "fn synthetic_session(input: &PaperInput) -> Result<KernelSession, String> {}\n"
+                "    fn synthetic_control_release_is_not_another_authoritys_authorization() {}\n",
+            ),
+            (
+                "simulation/paper-runner/tests/quarantine.rs",
+                'if text.contains("ArtifactStatus::ApprovedForPaper")\n'
+                '    || text.contains("paper-synthetic-statement")\n',
+            ),
+            (
+                "crates/broker-adapter/tests/simulation_gate.rs",
+                "//! Static proof that `SimulatedBroker` is gated out.\n"
+                'if text.contains("SimulatedBroker") {}\n',
+            ),
+        )
+        for path, text in cases:
+            with self.subTest(path=path):
+                self.assertEqual(scan_text(text, path=path), [])
+
+    def test_production_paths_still_reject_every_current_shape(self) -> None:
+        """Verify all banned shapes are still rejected in a production source."""
+        text = (
+            "use broker_adapter::SimulatedBroker;\n"
+            "status: ArtifactStatus::ApprovedForPaper,\n"
+            'name: "Synthetic paper index".to_owned(),\n'
+            'statement_ref: "paper-synthetic-statement".to_owned(),\n'
+            "fn synthetic_session() {}\n"
+            "fn synthetic_control_release_is_not_another_authoritys_authorization() {}\n"
+        )
+        findings = scan_text(text, path="apps/prod/src/lib.rs")
+        self.assertEqual(
+            {item.match for item in findings},
+            {
+                "SimulatedBroker",
+                "ApprovedForPaper",
+                "Synthetic paper index",
+                "paper-synthetic-statement",
+                "synthetic_session",
+                "synthetic_control_release_is_not_another_authoritys_authorization",
+            },
+        )
+
+    def test_boundary_allowance_is_structural_and_narrow(self) -> None:
+        """Verify a new banned shape is allowed only under the D11 boundary."""
+        text = "fn synthetic_price_session() -> KernelSession { unimplemented!() }\n"
+        self.assertEqual(scan_text(text, path="simulation/other/src/lib.rs"), [])
+        self.assertEqual(scan_text(text, path="crates/prod/tests/simulation.rs"), [])
+        self.assertTrue(scan_text(text, path="apps/prod/src/lib.rs"))
+
     def test_injected_new_synthetic_application_is_rejected(self) -> None:
-        """Verify a brand-new synthetic application name fails closed in an excepted file."""
+        """Verify a brand-new synthetic application fails closed in production source."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            probe = root / "apps" / "paper-runner" / "src" / "lib.rs"
+            probe = root / "apps" / "prod" / "src" / "lib.rs"
             probe.parent.mkdir(parents=True)
             probe.write_text(
                 "fn synthetic_price_session() -> KernelSession { unimplemented!() }\n",
@@ -369,19 +460,37 @@ class SyntheticMarketPolicyTests(unittest.TestCase):
             )
             findings = check(root)
             self.assertTrue(any(item.rule == "synthetic-application-item" for item in findings))
-            self.assertTrue(all(item.path == "apps/paper-runner/src/lib.rs" for item in findings))
+            self.assertTrue(all(item.path == "apps/prod/src/lib.rs" for item in findings))
 
-    def test_injected_new_dependency_is_rejected(self) -> None:
-        """Verify a newly named quarantined dependency fails closed."""
+    def test_injected_new_synthetic_item_in_excepted_source_is_rejected(self) -> None:
+        """Verify an exact exception does not allow a new synthetic item in production."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            probe = root / "Cargo.toml"
+            probe = root / "crates" / "broker-adapter" / "src" / "simulator.rs"
+            probe.parent.mkdir(parents=True)
+            probe.write_text(
+                "fn synthetic_price_session() -> KernelSession { unimplemented!() }\n",
+                encoding="utf-8",
+            )
+            findings = check(root)
+            self.assertEqual(
+                [(item.path, item.rule) for item in findings],
+                [("crates/broker-adapter/src/simulator.rs", "synthetic-application-item")],
+            )
+
+    def test_injected_new_dependency_is_rejected(self) -> None:
+        """Verify a quarantined dependency fails closed in a production manifest."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            probe = root / "apps" / "prod" / "Cargo.toml"
+            probe.parent.mkdir(parents=True)
             probe.write_text(
                 "[dependencies]\nquarantined-market-sim-v2 = \"0.1\"\n",
                 encoding="utf-8",
             )
             findings = check(root)
             self.assertEqual([item.match for item in findings], ["quarantined-market-sim-v2"])
+            self.assertTrue(all(item.path == "apps/prod/Cargo.toml" for item in findings))
 
     def test_gate_source_and_evidence_are_not_scanned(self) -> None:
         """Verify gate source and evidence are not scanned."""
