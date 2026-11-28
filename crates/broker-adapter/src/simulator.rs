@@ -1,4 +1,9 @@
-//! Deterministic broker simulator. No network, SDK or real endpoint.
+// SPDX-License-Identifier: Apache-2.0
+//! SIMULATION ONLY: deterministic broker simulator. No network, SDK or real endpoint.
+//!
+//! This module is compiled only under `cfg(test)` or the explicit
+//! `market-shaped-tests` feature; production application builds cannot import
+//! `SimulatedBroker` from the adapter crate.
 //!
 //! The simulator is scripted so contract tests can reproduce acknowledgement,
 //! rejection, timeout-after-submission, partial fills, duplicate events and

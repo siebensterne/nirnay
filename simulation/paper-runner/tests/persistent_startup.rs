@@ -22,7 +22,7 @@ use std::{
     },
 };
 
-use paper_runner::{
+use paper_runner_simulation::{
     OwnershipClearEvidence, //
     PaperMode,
     PersistentStartup,

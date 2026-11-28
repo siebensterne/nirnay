@@ -1,10 +1,21 @@
-//! Run a deterministic paper session from an immutable PIT dataset.
+// SPDX-License-Identifier: Apache-2.0
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+//! Dataset execution-path probe. This is NOT a paper trading service.
 //!
-//! This binary is an application adapter, not a new execution engine. It reads
-//! canonical `MarketEvent` rows, converts them to exact `trading-core` quote
-//! types, emits one operator-configured strategy intent, and drives the public
-//! `PaperEngine` API. The engine owns risk, order lifecycle and the account
-//! journal. No broker SDK or live routing is involved.
+//! It drives canonical dataset quotes through the engine to observe the
+//! execution path, and it constructs no strategy intent or decision. It refuses
+//! to run unless a structurally VERIFIED NDC manifest/receipt pair, an explicit
+//! ACCEPTED dataset proof and a real strategy-artifact digest are supplied and
+//! checked against the dataset bytes. Missing values stay missing; nothing is
+//! fabricated. An empty feature map is never reported as decision lineage.
+//!
+//! # Evidence caveat
+//!
+//! This probe checks that caller-supplied proof files declare `VERIFIED`,
+//! `ADMITTED` and `ACCEPTED` states and that their digests are mutually bound
+//! and bound to the dataset and artifact bytes. It does **NOT** verify NDC
+//! signatures or release authenticity, and it grants no rights or dataset
+//! acceptance. A positive result is an execution-path preflight only.
 
 use std::collections::{
     BTreeMap, //
@@ -39,6 +50,7 @@ use risk_engine::RiskPolicy;
 use serde::{
     Deserialize, //
     Serialize,
+    de::DeserializeOwned,
 };
 use sha2::{
     Digest, //
@@ -48,20 +60,16 @@ use trading_core::{
     AccountId, //
     AlgoId,
     Continuity,
-    DecisionRecord,
-    EventPayload,
     EventTimes,
     Instrument,
     InstrumentCatalog,
     InstrumentId,
     InstrumentType,
-    IntentId,
     Isin,
     JournalRef,
     Listing,
     ListingStatus,
     LogicalNanos,
-    OrderIntent,
     Paise,
     PricePaise,
     Product,
@@ -79,8 +87,8 @@ use trading_core::{
     Venue,
 };
 
-/// Operator-owned, versioned run configuration. Every money value is an
-/// integer; no decimal or floating-point conversion occurs in this adapter.
+/// Operator-owned run configuration. Every money value is an integer; no
+/// decimal or floating-point conversion occurs in this probe.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RunSpec {
@@ -90,13 +98,10 @@ struct RunSpec {
     account_id: u64,
     strategy_id: u64,
     algo_id: u64,
-    strategy_version: String,
-    starting_cash_paise: i64,
     trade_date: String,
     max_quote_age_ns: u64,
     instrument: InstrumentSpec,
     risk: RiskSpec,
-    strategy: StrategySpec,
 }
 
 #[derive(Debug, Deserialize)]
@@ -124,11 +129,49 @@ struct RiskSpec {
     allow_short: bool,
 }
 
+/// Minimal verified NDC release binding required before any dataset bytes are
+/// touched. This probe checks structural and digest consistency; it is not an
+/// NDC release verifier and grants no rights.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StrategySpec {
-    max_entry_price_paise: i64,
-    order_quantity: u64,
+struct NdcManifestProof {
+    schema_version: u32,
+    contract_version: String,
+    release_id: String,
+    dataset_id: String,
+    dataset_sha256: String,
+    verification: String,
+    receipt_sha256: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NdcReceiptProof {
+    schema_version: u32,
+    receipt_id: String,
+    manifest_sha256: String,
+    dataset_sha256: String,
+    verdict: String,
+    rights: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcceptedDatasetProof {
+    schema_version: u32,
+    dataset_id: String,
+    dataset_sha256: String,
+    decision: String,
+    strategy_artifact_sha256: String,
+    verified_by: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrategyArtifactProof {
+    schema_version: u32,
+    candidate_id: String,
+    status: String,
 }
 
 /// Only the fields needed for quote conversion are parsed. Unknown fields in
@@ -153,42 +196,219 @@ struct Level {
 }
 
 #[derive(Debug, Serialize)]
-struct RunReport {
+struct ProbeReport {
     schema_version: u32,
+    probe: &'static str,
     stream_id: String,
     dataset_sha256: String,
     input_rows: u64,
     quotes_accepted: u64,
-    /// Whether the decision was recorded in the paper journal. This does not
-    /// assert risk acceptance, order creation, dispatch or a fill.
-    decision_recorded: bool,
-    decision_deduplicated: bool,
     journal_records: usize,
     journal_sha256: String,
-    evidence_sequence: u64,
-    evidence_hash: String,
+    evidence_sequence: Option<u64>,
+    evidence_hash: Option<String>,
     verification: String,
-    paper_fill_model_notice: &'static str,
+    ndc_manifest_sha256: String,
+    ndc_receipt_sha256: String,
+    accepted_dataset_proof_sha256: String,
+    strategy_artifact_sha256: String,
+    decision_lineage: &'static str,
+    probe_notice: &'static str,
 }
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "paper-engine-run",
-    about = "Run a deterministic paper session from an immutable PIT dataset"
+    name = "dataset-execution-probe",
+    about = "Fail-closed dataset execution-path probe; not a paper trading service"
 )]
 struct Args {
-    /// Directory containing an immutable dataset (manifest.json, events.jsonl).
+    /// Directory containing an immutable dataset (events.jsonl).
     #[arg(long)]
     dataset: PathBuf,
     /// Operator-owned run specification.
     #[arg(long)]
     spec: PathBuf,
-    /// Destination directory for the account journal and run report.
+    /// Destination directory for the account journal and probe report.
     #[arg(long)]
     output: PathBuf,
+    /// Verified NDC release manifest binding.
+    #[arg(long)]
+    ndc_manifest: PathBuf,
+    /// Verified NDC admission receipt bound to that manifest.
+    #[arg(long)]
+    ndc_receipt: PathBuf,
+    /// Explicit accepted-dataset proof bound to the manifest and artifact.
+    #[arg(long)]
+    dataset_proof: PathBuf,
+    /// Real frozen strategy artifact whose digest is bound by the proof.
+    #[arg(long)]
+    strategy_artifact: PathBuf,
     /// Reopen an existing journal and verify idempotent replay.
     #[arg(long)]
     replay: bool,
+}
+
+#[derive(Debug)]
+struct ProbeProofs {
+    manifest_sha256: String,
+    receipt_sha256: String,
+    dataset_proof_sha256: String,
+    strategy_artifact_sha256: String,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn require_digest(value: &str, field: &str) -> anyhow::Result<()> {
+    ensure!(
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            && value.bytes().any(|byte| byte != b'0'),
+        "{field} must be a non-zero 64-character lowercase hex digest"
+    );
+    Ok(())
+}
+
+fn read_proof_bytes(path: &Path, label: &str) -> anyhow::Result<Vec<u8>> {
+    ensure!(path.is_file(), "{label} is missing: {}", path.display());
+    std::fs::read(path).with_context(|| format!("reading {label}"))
+}
+
+fn parse_proof<T: DeserializeOwned>(bytes: &[u8], label: &str) -> anyhow::Result<T> {
+    serde_json::from_slice(bytes).with_context(|| format!("invalid {label}"))
+}
+
+/// Canonical digest of a proof with its reciprocal binding field removed, so
+/// the two manifest/receipt bindings are not circular.
+fn digest_without(bytes: &[u8], field: &str, label: &str) -> anyhow::Result<String> {
+    let mut value: serde_json::Value =
+        parse_proof(bytes, label).with_context(|| format!("parsing {label} for binding"))?;
+    let object = value
+        .as_object_mut()
+        .with_context(|| format!("{label} is not a JSON object"))?;
+    ensure!(
+        object.remove(field).is_some(),
+        "{label} lacks the binding field {field}"
+    );
+    let canonical = serde_json::to_vec(&value).context("serializing canonical proof")?;
+    Ok(sha256_hex(&canonical))
+}
+
+/// Fail-closed proof gate. Every required input is read and validated before
+/// the dataset is opened. No field is defaulted, invented or inferred.
+fn validate_proofs(args: &Args, dataset_sha256: &str) -> anyhow::Result<ProbeProofs> {
+    let manifest_bytes = read_proof_bytes(&args.ndc_manifest, "NDC manifest")?;
+    let receipt_bytes = read_proof_bytes(&args.ndc_receipt, "NDC receipt")?;
+    let proof_bytes = read_proof_bytes(&args.dataset_proof, "accepted-dataset proof")?;
+    let artifact_bytes = read_proof_bytes(&args.strategy_artifact, "strategy artifact")?;
+    ensure!(
+        !artifact_bytes.is_empty(),
+        "strategy artifact is empty; no real digest can be derived"
+    );
+
+    let manifest: NdcManifestProof = parse_proof(&manifest_bytes, "NDC manifest")?;
+    let receipt: NdcReceiptProof = parse_proof(&receipt_bytes, "NDC receipt")?;
+    let dataset_proof: AcceptedDatasetProof = parse_proof(&proof_bytes, "accepted-dataset proof")?;
+    let artifact: StrategyArtifactProof = parse_proof(&artifact_bytes, "strategy artifact")?;
+
+    ensure!(
+        manifest.schema_version == 1,
+        "unsupported NDC manifest schema"
+    );
+    ensure!(
+        receipt.schema_version == 1,
+        "unsupported NDC receipt schema"
+    );
+    ensure!(
+        dataset_proof.schema_version == 1,
+        "unsupported accepted-dataset proof schema"
+    );
+    ensure!(
+        artifact.schema_version == 1,
+        "unsupported strategy artifact schema"
+    );
+    ensure!(
+        manifest.verification == "VERIFIED",
+        "NDC manifest is not marked VERIFIED"
+    );
+    ensure!(
+        receipt.verdict == "VERIFIED",
+        "NDC receipt verdict is not VERIFIED"
+    );
+    ensure!(
+        receipt.rights == "ADMITTED",
+        "NDC receipt does not carry an ADMITTED rights decision"
+    );
+    ensure!(
+        dataset_proof.decision == "ACCEPTED",
+        "dataset proof does not carry an ACCEPTED decision"
+    );
+    ensure!(
+        !manifest.contract_version.is_empty()
+            && !manifest.release_id.is_empty()
+            && !manifest.dataset_id.is_empty()
+            && !receipt.receipt_id.is_empty()
+            && !dataset_proof.dataset_id.is_empty()
+            && !dataset_proof.verified_by.is_empty()
+            && !artifact.candidate_id.is_empty(),
+        "proof identities must be present"
+    );
+    ensure!(
+        artifact.status == "validated",
+        "strategy artifact must be a real validated artifact; no approval is invented"
+    );
+
+    let manifest_sha256 = digest_without(&manifest_bytes, "receipt_sha256", "NDC manifest")?;
+    let receipt_sha256 = digest_without(&receipt_bytes, "manifest_sha256", "NDC receipt")?;
+    let dataset_proof_sha256 = sha256_hex(&proof_bytes);
+    let strategy_artifact_sha256 = sha256_hex(&artifact_bytes);
+
+    require_digest(&manifest.dataset_sha256, "manifest dataset_sha256")?;
+    require_digest(&receipt.dataset_sha256, "receipt dataset_sha256")?;
+    require_digest(&dataset_proof.dataset_sha256, "proof dataset_sha256")?;
+    require_digest(&manifest.receipt_sha256, "manifest receipt_sha256")?;
+    require_digest(&receipt.manifest_sha256, "receipt manifest_sha256")?;
+    require_digest(
+        &dataset_proof.strategy_artifact_sha256,
+        "proof strategy_artifact_sha256",
+    )?;
+    require_digest(
+        &strategy_artifact_sha256,
+        "computed strategy artifact digest",
+    )?;
+
+    ensure!(
+        manifest.dataset_sha256 == dataset_sha256
+            && receipt.dataset_sha256 == dataset_sha256
+            && dataset_proof.dataset_sha256 == dataset_sha256,
+        "dataset digest is not bound by all three proofs"
+    );
+    ensure!(
+        manifest.dataset_id == dataset_proof.dataset_id,
+        "dataset identity differs between the manifest and the accepted-dataset proof"
+    );
+    ensure!(
+        manifest.receipt_sha256 == receipt_sha256,
+        "NDC manifest does not bind the supplied receipt"
+    );
+    ensure!(
+        receipt.manifest_sha256 == manifest_sha256,
+        "NDC receipt does not bind the supplied manifest"
+    );
+    ensure!(
+        dataset_proof.strategy_artifact_sha256 == strategy_artifact_sha256,
+        "accepted-dataset proof does not bind the real strategy artifact digest"
+    );
+
+    Ok(ProbeProofs {
+        manifest_sha256,
+        receipt_sha256,
+        dataset_proof_sha256,
+        strategy_artifact_sha256,
+    })
 }
 
 fn quantity(value: u64) -> anyhow::Result<Quantity> {
@@ -314,7 +534,7 @@ fn engine_config(spec: &RunSpec, instrument: Instrument) -> anyhow::Result<Engin
     let instrument_id = InstrumentId::new(&spec.instrument.instrument_id)
         .context("invalid instrument_id in spec")?;
     let risk = RiskPolicy {
-        version: "dataset-paper-v1".to_owned(),
+        version: "dataset-probe-v1".to_owned(),
         allowed_accounts: BTreeSet::from([account]),
         allowed_strategies: BTreeSet::from([strategy]),
         allowed_algos: BTreeSet::from([algo]),
@@ -359,7 +579,7 @@ fn engine_config(spec: &RunSpec, instrument: Instrument) -> anyhow::Result<Engin
         stream_id: spec.stream_id.clone(),
         run_id: RunId::parse(&spec.run_id).context("invalid run_id")?,
         account_id: account,
-        starting_cash: Paise(spec.starting_cash_paise),
+        starting_cash: Paise(0),
         trade_date,
         instruments: InstrumentCatalog::new(vec![instrument])
             .context("invalid instrument catalog")?,
@@ -383,7 +603,7 @@ fn catalog_instrument(spec: &RunSpec) -> anyhow::Result<Instrument> {
         reference_source: None,
         reference_sha256_hex: None,
         effective_month: None,
-        schedule_revision: "dataset-paper-v1".to_owned(),
+        schedule_revision: "dataset-probe-v1".to_owned(),
         schedule_effective_from: None,
         schedule_sha256_hex: None,
         calendar_revision: None,
@@ -423,11 +643,6 @@ fn catalog_instrument(spec: &RunSpec) -> anyhow::Result<Instrument> {
     })
 }
 
-fn dataset_digest(path: &Path) -> anyhow::Result<String> {
-    let bytes = std::fs::read(path).context("reading dataset events.jsonl")?;
-    Ok(format!("{:x}", Sha256::digest(&bytes)))
-}
-
 fn journal_digest(path: &Path) -> anyhow::Result<String> {
     let mut hasher = Sha256::new();
     let mut paths = vec![path.to_path_buf()];
@@ -454,68 +669,6 @@ fn journal_digest(path: &Path) -> anyhow::Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// Domain separator for the decision build-identity digest.
-const BUILD_IDENTITY_DOMAIN: &[u8] = b"paper-run-decision-build-identity-v1\0";
-
-/// Reject an unbound, malformed or zero build identity before a decision is
-/// constructed. A decision may only carry a digest derived from the executing
-/// artifact and the run inputs.
-fn validate_build_identity(hex: &str) -> anyhow::Result<()> {
-    ensure!(
-        hex.len() == 64
-            && hex
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-            && hex.bytes().any(|byte| byte != b'0'),
-        "decision build identity must be a non-zero 64-character lowercase hex digest"
-    );
-    Ok(())
-}
-
-/// Compute a deterministic build identity from explicit binary bytes.
-///
-/// This binds a decision to the binary artifact actually executed, together
-/// with the operator spec bytes and the strategy version/configuration
-/// digest. It is not a claim about source-code truth or rights over the
-/// inputs; it identifies what this process ran.
-fn build_identity_digest(
-    executable_bytes: &[u8],
-    spec_bytes: &[u8],
-    strategy_version: &str,
-    configuration_hash: &str,
-) -> anyhow::Result<String> {
-    let mut hasher = Sha256::new();
-    hasher.update(BUILD_IDENTITY_DOMAIN);
-    hasher.update((executable_bytes.len() as u64).to_be_bytes());
-    hasher.update(executable_bytes);
-    hasher.update((spec_bytes.len() as u64).to_be_bytes());
-    hasher.update(spec_bytes);
-    hasher.update(strategy_version.as_bytes());
-    hasher.update([0]);
-    hasher.update(configuration_hash.as_bytes());
-    let digest = format!("{:x}", hasher.finalize());
-    validate_build_identity(&digest)?;
-    Ok(digest)
-}
-
-/// Bind the decision to the exact binary artifact running this session.
-/// Replaying the same binary with the same spec reproduces the same digest.
-fn source_build_hash(
-    spec_bytes: &[u8],
-    strategy_version: &str,
-    configuration_hash: &str,
-) -> anyhow::Result<String> {
-    let executable = std::env::current_exe().context("locating current executable")?;
-    let executable_bytes = std::fs::read(&executable)
-        .with_context(|| format!("reading executing binary {}", executable.display()))?;
-    build_identity_digest(
-        &executable_bytes,
-        spec_bytes,
-        strategy_version,
-        configuration_hash,
-    )
-}
-
 fn run(args: Args) -> anyhow::Result<()> {
     ensure!(args.spec.is_file(), "run spec does not exist");
     let events_path = args.dataset.join("events.jsonl");
@@ -526,17 +679,14 @@ fn run(args: Args) -> anyhow::Result<()> {
         spec.schema_version == 1,
         "unsupported run spec schema_version"
     );
-    ensure!(
-        spec.strategy.order_quantity > 0
-            && spec
-                .strategy
-                .order_quantity
-                .is_multiple_of(spec.instrument.market_lot),
-        "order_quantity must be a positive multiple of market_lot"
-    );
+
+    let event_bytes = std::fs::read(&events_path).context("reading dataset events")?;
+    let dataset_sha256 = sha256_hex(&event_bytes);
+    // Fail closed before any engine state is created.
+    let proofs = validate_proofs(&args, &dataset_sha256)?;
 
     if !args.replay {
-        std::fs::create_dir(&args.output).context("creating run output directory")?;
+        std::fs::create_dir(&args.output).context("creating probe output directory")?;
     }
     let journal_path = args.output.join("journal.jsonl");
     ensure!(
@@ -555,19 +705,21 @@ fn run(args: Args) -> anyhow::Result<()> {
         available_time: LogicalNanos::new(1),
         recorded_time_utc: UtcNanos::new(1),
     };
-    let report_path = args.output.join("run-report.json");
+    let report_path = args.output.join("probe-report.json");
     let replay_evidence: Option<JournalRef> = if args.replay && report_path.exists() {
-        let bytes = std::fs::read(&report_path).context("reading prior run report")?;
+        let bytes = std::fs::read(&report_path).context("reading prior probe report")?;
         let prior: serde_json::Value =
-            serde_json::from_slice(&bytes).context("invalid prior run report")?;
-        let sequence = prior["evidence_sequence"]
-            .as_u64()
-            .context("prior report lacks evidence sequence")?;
-        let hash_hex = prior["evidence_hash"]
-            .as_str()
-            .context("prior report lacks evidence hash")?
-            .to_owned();
-        Some(JournalRef { sequence, hash_hex })
+            serde_json::from_slice(&bytes).context("invalid prior probe report")?;
+        match (
+            prior["evidence_sequence"].as_u64(),
+            prior["evidence_hash"].as_str(),
+        ) {
+            (Some(sequence), Some(hash_hex)) => Some(JournalRef {
+                sequence,
+                hash_hex: hash_hex.to_owned(),
+            }),
+            _ => None,
+        }
     } else {
         None
     };
@@ -583,7 +735,7 @@ fn run(args: Args) -> anyhow::Result<()> {
         engine
             .set_session_phase(
                 SessionPhase::Continuous,
-                "dataset-paper-v1",
+                "dataset-probe-v1",
                 start_times.clone(),
             )
             .context("setting continuous session")?;
@@ -593,19 +745,16 @@ fn run(args: Args) -> anyhow::Result<()> {
                     positions: Some(BTreeMap::new()),
                     active_orders: Some(BTreeSet::new()),
                 },
-                "dataset-paper-startup",
+                "dataset-probe-startup",
                 start_times.clone(),
             )
             .context("reconciling starting account state")?;
     }
 
-    let file = std::fs::File::open(&events_path).context("opening dataset events")?;
     let mut input_rows = 0_u64;
-    let mut last_received_ns = 0_u64;
     let mut quotes_accepted = 0_u64;
-    let mut trigger: Option<(DatasetEvent, OrderIntent)> = None;
-    let mut evidence: Vec<JournalRef> = Vec::new();
-    for (index, line) in BufReader::new(file).lines().enumerate() {
+    let mut last_evidence: Option<JournalRef> = replay_evidence.clone();
+    for (index, line) in BufReader::new(event_bytes.as_slice()).lines().enumerate() {
         let line = line.with_context(|| format!("reading dataset row {}", index + 1))?;
         if line.trim().is_empty() {
             bail!("dataset contains a blank row at {}", index + 1);
@@ -631,7 +780,6 @@ fn run(args: Args) -> anyhow::Result<()> {
             index + 1,
             event.event_kind
         );
-        last_received_ns = last_received_ns.max(event.received_utc_ns);
         let times = times_for(&event)?;
         let quote = quote_for(&event, &instrument_id, venue)
             .with_context(|| format!("invalid quote at dataset row {}", index + 1))?;
@@ -639,44 +787,17 @@ fn run(args: Args) -> anyhow::Result<()> {
             .on_quote(
                 format!("dataset:{}", event.venue),
                 event_sequence(&event)?,
-                quote.clone(),
-                times.clone(),
+                quote,
+                times,
             )
             .with_context(|| format!("quote rejected at dataset row {}", index + 1))?;
         if outcome != paper_engine::QuoteOutcome::Late {
             quotes_accepted += 1;
             if let Some(record) = engine.records().last() {
-                evidence = vec![JournalRef {
+                last_evidence = Some(JournalRef {
                     sequence: record.sequence,
                     hash_hex: record.hash.hex(),
-                }];
-            }
-        }
-        if trigger.is_none()
-            && let Some(ask) = quote.ask_price
-            && ask.get().0 <= spec.strategy.max_entry_price_paise
-        {
-            {
-                let digest = Sha256::digest(format!("{}:{}", spec.run_id, event.event_id));
-                let bytes: [u8; 8] = digest[..8].try_into().context("short intent digest")?;
-                let intent = OrderIntent {
-                    intent_id: IntentId::new(u64::from_le_bytes(bytes) | 1)
-                        .context("invalid deterministic intent id")?,
-                    account_id: AccountId::new(spec.account_id)?,
-                    strategy_id: StrategyId::new(spec.strategy_id)?,
-                    strategy_version: spec.strategy_version.clone(),
-                    algo_id: AlgoId::new(spec.algo_id)?,
-                    instrument_id: instrument_id.clone(),
-                    venue,
-                    side: Side::Buy,
-                    product: Product::Delivery,
-                    quantity: quantity(spec.strategy.order_quantity)?,
-                    limit_price: ask,
-                    reason: "dataset_paper_first_eligible_quote".to_owned(),
-                    evidence: evidence.clone(),
-                    expires_at: LogicalNanos::new(u64::MAX),
-                };
-                trigger = Some((event, intent));
+                });
             }
         }
         input_rows += 1;
@@ -684,56 +805,6 @@ fn run(args: Args) -> anyhow::Result<()> {
     ensure!(input_rows > 0, "dataset is empty");
     ensure!(quotes_accepted > 0, "no quotes were accepted by the engine");
 
-    let mut decision_recorded = false;
-    let mut decision_deduplicated = false;
-    if let Some((event, intent)) = trigger {
-        let configuration_hash = format!("{:x}", Sha256::digest(&spec_bytes));
-        let source_build_hash =
-            source_build_hash(&spec_bytes, &spec.strategy_version, &configuration_hash)?;
-        let decision = DecisionRecord {
-            strategy_id: intent.strategy_id,
-            strategy_version: intent.strategy_version.clone(),
-            source_build_hash,
-            configuration_hash,
-            dataset_hash: dataset_digest(&events_path)?,
-            input_refs: match &replay_evidence {
-                Some(reference) => vec![reference.clone()],
-                None => intent.evidence.clone(),
-            },
-            features_fixed_point: BTreeMap::new(),
-            rationale: format!("first eligible dataset quote {}", event.event_id),
-            intent: Some(intent),
-        };
-        let intent_id = decision
-            .intent
-            .as_ref()
-            .map(|intent| intent.intent_id)
-            .context("decision has no intent")?;
-        let already_recorded = engine.records().iter().any(|record| {
-            matches!(
-                &record.body.payload,
-                EventPayload::DecisionMade { decision }
-                    if decision.intent.as_ref().is_some_and(|intent| intent.intent_id == intent_id)
-            )
-        });
-        if already_recorded {
-            decision_deduplicated = true;
-        } else {
-            let submit_ns =
-                i64::try_from(last_received_ns + 1).context("submit time outside i64 range")?;
-            let submit_times = EventTimes {
-                source_time_utc: None,
-                received_time_utc: UtcNanos::new(submit_ns),
-                available_time: LogicalNanos::new(last_received_ns + 1),
-                recorded_time_utc: UtcNanos::new(submit_ns),
-            };
-            let outcome = engine
-                .submit_decision(decision, submit_times)
-                .context("submitting strategy decision")?;
-            decision_recorded = true;
-            decision_deduplicated = outcome.deduplicated;
-        }
-    }
     if !args.replay {
         engine
             .reconcile(
@@ -741,7 +812,7 @@ fn run(args: Args) -> anyhow::Result<()> {
                     positions: None,
                     active_orders: None,
                 },
-                "dataset-paper-final",
+                "dataset-probe-final",
                 EventTimes {
                     source_time_utc: None,
                     received_time_utc: UtcNanos::new(i64::MAX - 1),
@@ -752,36 +823,38 @@ fn run(args: Args) -> anyhow::Result<()> {
             .context("final account reconciliation")?;
     }
 
-    let evidence_ref = replay_evidence.clone().unwrap_or_else(|| {
-        evidence.first().cloned().unwrap_or(JournalRef {
-            sequence: 0,
-            hash_hex: "0".repeat(64),
-        })
-    });
-    let report = RunReport {
+    let report = ProbeReport {
         schema_version: 1,
+        probe: "dataset-execution-probe",
         stream_id: spec.stream_id.clone(),
-        dataset_sha256: dataset_digest(&events_path)?,
+        dataset_sha256,
         input_rows,
         quotes_accepted,
-        decision_recorded,
-        decision_deduplicated,
         journal_records: engine.records().len(),
         journal_sha256: journal_digest(&journal_path)?,
-        evidence_sequence: evidence_ref.sequence,
-        evidence_hash: evidence_ref.hash_hex.clone(),
+        evidence_sequence: last_evidence.as_ref().map(|reference| reference.sequence),
+        evidence_hash: last_evidence.map(|reference| reference.hash_hex),
         verification: format!("{:?}", engine.verification_report()),
-        paper_fill_model_notice: "displayed-liquidity paper fill model; not an exchange matching engine or historical execution simulation",
+        ndc_manifest_sha256: proofs.manifest_sha256,
+        ndc_receipt_sha256: proofs.receipt_sha256,
+        accepted_dataset_proof_sha256: proofs.dataset_proof_sha256,
+        strategy_artifact_sha256: proofs.strategy_artifact_sha256,
+        decision_lineage: "ABSENT: this probe constructs no strategy intent or decision",
+        probe_notice: "execution-path probe only; no paper service, no fill model and no strategy claim",
     };
     if report_path.exists() {
-        let prior_bytes = std::fs::read(&report_path).context("reading existing run report")?;
+        let prior_bytes = std::fs::read(&report_path).context("reading existing probe report")?;
         let prior: serde_json::Value =
-            serde_json::from_slice(&prior_bytes).context("invalid existing run report")?;
+            serde_json::from_slice(&prior_bytes).context("invalid existing probe report")?;
         for (field, expected) in [
             ("dataset_sha256", serde_json::json!(report.dataset_sha256)),
             ("journal_records", serde_json::json!(report.journal_records)),
             ("journal_sha256", serde_json::json!(report.journal_sha256)),
             ("verification", serde_json::json!(report.verification)),
+            (
+                "strategy_artifact_sha256",
+                serde_json::json!(report.strategy_artifact_sha256),
+            ),
         ] {
             if prior[field] != expected {
                 bail!(
@@ -792,14 +865,12 @@ fn run(args: Args) -> anyhow::Result<()> {
             }
         }
     }
-    let bytes = serde_json::to_vec_pretty(&report).context("serializing run report")?;
-    std::fs::write(&report_path, bytes).context("writing run report")?;
+    let bytes = serde_json::to_vec_pretty(&report).context("serializing probe report")?;
+    std::fs::write(&report_path, bytes).context("writing probe report")?;
     eprintln!(
-        "paper_run rows={rows} quotes={quotes} decision={decision} dedup={dedup} records={records}",
+        "dataset_execution_probe rows={rows} quotes={quotes} records={records}",
         rows = report.input_rows,
         quotes = report.quotes_accepted,
-        decision = report.decision_recorded,
-        dedup = report.decision_deduplicated,
         records = report.journal_records
     );
     Ok(())
@@ -811,84 +882,131 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        build_identity_digest, //
-        validate_build_identity,
-    };
+    use super::*;
 
-    const EXECUTABLE_BYTES: &[u8] = b"synthetic-executable-artifact-bytes";
-    const CONFIGURATION_HASH: &str =
-        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-    #[test]
-    fn build_identity_is_nonzero_lowercase_hex_and_input_bound() {
-        let first = build_identity_digest(
-            EXECUTABLE_BYTES,
-            b"spec-alpha",
-            "strategy-v1",
-            CONFIGURATION_HASH,
-        )
-        .unwrap_or_default();
-        assert_eq!(first.len(), 64, "digest must be 64 characters");
-        assert!(
-            first
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-            "digest must be lowercase hex"
+    struct Fixture {
+        _root: tempfile::TempDir,
+        args: Args,
+    }
+
+    fn fixture() -> Fixture {
+        let root = tempfile::tempdir().expect("temp dir");
+        let path = |name: &str| root.path().join(name);
+        let manifest_template = format!(
+            r#"{{"schema_version":1,"contract_version":"ndc-v2","release_id":"REL-1","dataset_id":"DS-1","dataset_sha256":"{DIGEST}","verification":"VERIFIED","receipt_sha256":"PENDING"}}"#
         );
-        assert!(
-            first.bytes().any(|byte| byte != b'0'),
-            "digest must be non-zero"
+        let receipt_template = format!(
+            r#"{{"schema_version":1,"receipt_id":"RCP-1","manifest_sha256":"PENDING","dataset_sha256":"{DIGEST}","verdict":"VERIFIED","rights":"ADMITTED"}}"#
         );
-
-        let repeated = build_identity_digest(
-            EXECUTABLE_BYTES,
-            b"spec-alpha",
-            "strategy-v1",
-            CONFIGURATION_HASH,
-        )
-        .unwrap_or_default();
-        assert_eq!(
-            first, repeated,
-            "same artifact and spec must reproduce the digest"
+        let manifest_bytes = manifest_template.replace(
+            "PENDING",
+            &digest_without(
+                receipt_template.as_bytes(),
+                "manifest_sha256",
+                "NDC receipt",
+            )
+            .expect("receipt binding"),
         );
-
-        let changed_spec = build_identity_digest(
-            EXECUTABLE_BYTES,
-            b"spec-beta",
-            "strategy-v1",
-            CONFIGURATION_HASH,
-        )
-        .unwrap_or_default();
-        assert_ne!(first, changed_spec, "spec bytes must change the digest");
-
-        let changed_binary = build_identity_digest(
-            b"other-executable-artifact-bytes",
-            b"spec-alpha",
-            "strategy-v1",
-            CONFIGURATION_HASH,
-        )
-        .unwrap_or_default();
-        assert_ne!(first, changed_binary, "binary bytes must change the digest");
+        let receipt_bytes = receipt_template.replace(
+            "PENDING",
+            &digest_without(
+                manifest_template.as_bytes(),
+                "receipt_sha256",
+                "NDC manifest",
+            )
+            .expect("manifest binding"),
+        );
+        let proof = format!(
+            r#"{{"schema_version":1,"dataset_id":"DS-1","dataset_sha256":"{DIGEST}","decision":"ACCEPTED","strategy_artifact_sha256":"__ARTIFACT__","verified_by":"owner"}}"#
+        );
+        let artifact = r#"{"schema_version":1,"candidate_id":"strategy-1","status":"validated"}"#;
+        let proof_bytes = proof.replace("__ARTIFACT__", &sha256_hex(artifact.as_bytes()));
+        std::fs::write(path("manifest.json"), manifest_bytes).expect("write manifest");
+        std::fs::write(path("receipt.json"), receipt_bytes).expect("write receipt");
+        std::fs::write(path("proof.json"), proof_bytes).expect("write proof");
+        std::fs::write(path("artifact.json"), artifact).expect("write artifact");
+        let args = Args {
+            dataset: path("dataset"),
+            spec: path("spec.json"),
+            output: path("out"),
+            ndc_manifest: path("manifest.json"),
+            ndc_receipt: path("receipt.json"),
+            dataset_proof: path("proof.json"),
+            strategy_artifact: path("artifact.json"),
+            replay: false,
+        };
+        Fixture { _root: root, args }
     }
 
     #[test]
-    fn build_identity_rejects_zero_and_unbound_values() {
-        let rejected = [
-            "0".repeat(64),
-            "g".repeat(64),
-            "A".repeat(64),
-            "abc".to_owned(),
-        ];
-        for value in rejected {
-            assert!(
-                validate_build_identity(&value).is_err(),
-                "unbound value {value} must be rejected"
-            );
-        }
+    fn complete_proof_bundle_is_accepted() {
+        let fixture = fixture();
+        let proofs = validate_proofs(&fixture.args, DIGEST).expect("valid proofs");
+        assert_eq!(
+            proofs.strategy_artifact_sha256,
+            sha256_hex(artifact_bytes(&fixture.args).as_slice()),
+            "the real artifact digest is reported"
+        );
+    }
+
+    fn artifact_bytes(args: &Args) -> Vec<u8> {
+        std::fs::read(&args.strategy_artifact).expect("artifact bytes")
+    }
+
+    #[test]
+    fn probe_rejects_missing_ndc_manifest() {
+        let fixture = fixture();
+        std::fs::remove_file(&fixture.args.ndc_manifest).expect("remove manifest");
+        let error = validate_proofs(&fixture.args, DIGEST).expect_err("must refuse");
         assert!(
-            validate_build_identity(CONFIGURATION_HASH).is_ok(),
-            "a well-formed digest must be accepted"
+            error.to_string().contains("NDC manifest is missing"),
+            "the missing manifest is named: {error}"
+        );
+    }
+
+    #[test]
+    fn probe_rejects_missing_ndc_receipt() {
+        let fixture = fixture();
+        std::fs::remove_file(&fixture.args.ndc_receipt).expect("remove receipt");
+        let error = validate_proofs(&fixture.args, DIGEST).expect_err("must refuse");
+        assert!(
+            error.to_string().contains("NDC receipt is missing"),
+            "the missing receipt is named: {error}"
+        );
+    }
+
+    #[test]
+    fn probe_rejects_missing_strategy_artifact() {
+        let fixture = fixture();
+        std::fs::remove_file(&fixture.args.strategy_artifact).expect("remove artifact");
+        let error = validate_proofs(&fixture.args, DIGEST).expect_err("must refuse");
+        assert!(
+            error.to_string().contains("strategy artifact is missing"),
+            "the missing artifact is named: {error}"
+        );
+    }
+
+    #[test]
+    fn probe_rejects_empty_strategy_artifact_digest() {
+        let fixture = fixture();
+        std::fs::write(&fixture.args.strategy_artifact, b"").expect("empty artifact");
+        let error = validate_proofs(&fixture.args, DIGEST).expect_err("must refuse");
+        assert!(
+            error.to_string().contains("strategy artifact is empty"),
+            "an empty artifact has no usable digest: {error}"
+        );
+    }
+
+    #[test]
+    fn probe_rejects_unbound_dataset_digest() {
+        let fixture = fixture();
+        let other = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let error = validate_proofs(&fixture.args, other).expect_err("must refuse");
+        assert!(
+            error.to_string().contains("dataset digest is not bound"),
+            "dataset digest mismatch is named: {error}"
         );
     }
 }
