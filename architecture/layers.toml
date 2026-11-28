@@ -36,7 +36,10 @@ crates = ["upstox-feed-proto", "broker-adapter"]
 [[layer]]
 name = "apps"
 leaf = true
-crates = ["cost-cli", "upstox-tools", "fundamental-tools", "fyers-importer", "paper-runner", "kdb-lab"]
+# `paper-runner` is no longer a production workspace member: it owns its own
+# Cargo workspace under simulation/ so its simulator feature cannot unify into
+# production graphs. It is not registered in any production layer.
+crates = ["cost-cli", "upstox-tools", "fundamental-tools", "fyers-importer", "kdb-lab"]
 
 # Independent Nirnay release verification. The leaf marker keeps the verifier
 # separate from producer layers and from any shared validator dependency.

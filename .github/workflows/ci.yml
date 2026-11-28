@@ -26,6 +26,23 @@ jobs:
         run: cargo check --workspace --all-targets --locked
       - name: Architecture, waivers and claims
         run: cargo xtask check
+      # The D11 source scanner is a fast supplementary guard; this gate reads
+      # the resolved graph so an aliased or target-specific dependency, or an
+      # activated simulator feature, cannot pass as clean manifest text.
+      - name: Production Cargo build graph (self-test and gate)
+        run: |
+          python3 scripts/check_cargo_graph.py --self-test
+          python3 scripts/check_cargo_graph.py
+      # The exact production release command. The quarantined simulator is no
+      # longer a workspace member, so it is neither built nor feature-unified.
+      - name: Exact production release build
+        run: cargo build --release --locked --bins
+      - name: Simulator binary absent from release output
+        run: test ! -e target/release/paper-runner-simulation
+      # The production-component harness still compiles in CI from its own
+      # simulation workspace. No performance number is used as a gate.
+      - name: Compile production-components benchmark harness
+        run: cargo bench --manifest-path simulation/paper-runner/Cargo.toml --locked --bench production_components --no-run
       - name: Install cargo-deny
         uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
         with:
