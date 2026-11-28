@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "artifact": "r01-published-history-waiver.json",
+  "repository": "siebensterne/nirnay",
+  "pull_request": 197,
+  "topic_branch": "fix/r01-buildgraph-isolation-20261129",
+  "published_commit": "565590fb1e7cb4a4df6684b8bffa162dd8298e9e",
+  "final_commit": "7bd21271918cdff48bf23df2ef00df776eeeec7a",
+  "operations": [
+    "amend published commit",
+    "force push topic branch"
+  ],
+  "reason": "CI source-style reported one ruff SIM300 (Yoda condition) violation on an added line in scripts/check_cargo_graph.py; the line was corrected before review and the corrected tree was force-pushed.",
+  "policy_conflict": "git-policy.json sets history.published_commit_rewrite=false, history.force_push=false and lists 'amend published commits' as forbidden.",
+  "waiver": "One-time exception explicitly authorized by the task authority in the PR #197 follow-up instruction. The authority authorizes this disclosure and acknowledges the exception. Not a precedent for any other branch.",
+  "scope": "Limited to topic branch fix/r01-buildgraph-isolation-20261129; main was never rewritten.",
+  "commit_sequence_note": "Subsequent review fixes are new commits only. No further amend, force-push, rebase or reset is used on this branch.",
+  "no_merge": true
+}
