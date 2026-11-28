@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
-//! Static proof that `SimulatedBroker` is absent from the production surface.
-//!
-//! A production application builds broker-adapter with default features. The
-//! crate root gates both the module and its re-exports on the explicit
-//! `market-shaped-tests` opt-in, so a production binary that imports the
-//! simulator cannot compile. Contract tests enable the feature explicitly.
+//! Static proof that `SimulatedBroker` is gated out of the DEFAULT standalone
+//! production build. This is deliberately not a workspace-wide claim: Cargo
+//! feature unification can enable `market-shaped-tests` in workspace builds via
+//! the quarantined simulation crate, and the test records that caveat.
 
 use std::path::PathBuf;
 
@@ -26,6 +24,23 @@ fn simulator_module_is_gated() {
     assert!(
         lib.contains(&format!("{GATE}\npub use simulator::{{")),
         "the simulator re-exports must be directly behind the simulation gate"
+    );
+}
+
+#[test]
+fn feature_unification_caveat_is_recorded() {
+    let lib = source("src/lib.rs");
+    assert!(
+        lib.contains("DEFAULT standalone production build"),
+        "the default-build boundary must be stated without overclaim"
+    );
+    assert!(
+        lib.contains("Cargo unifies features across a workspace build"),
+        "the feature-unification caveat must be stated"
+    );
+    assert!(
+        lib.contains("not a workspace-wide prohibition"),
+        "the gate must not be overclaimed as a workspace-wide prohibition"
     );
 }
 

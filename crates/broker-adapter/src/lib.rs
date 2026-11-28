@@ -6,14 +6,21 @@
 //! SDK, network endpoint, live routing or order submission to a real venue
 //! exists here.
 //!
-//! # Simulation boundary
+//! # Simulation boundary and feature-unification caveat
 //!
-//! `SimulatedBroker` is simulation-only infrastructure. It is not compiled into
-//! any production application by default: the module and its re-exports are
-//! gated behind `#[cfg(any(test, feature = "market-shaped-tests"))]`. The
-//! explicit `market-shaped-tests` opt-in is reserved for contract tests and the
-//! quarantined simulation crate; no gate command enables it workspace-wide.
-//! A production binary that imports `SimulatedBroker` therefore fails to build.
+//! `SimulatedBroker` is simulation-only infrastructure. The module and its
+//! re-exports are gated behind `#[cfg(any(test, feature = "market-shaped-tests"))]`,
+//! so a **DEFAULT standalone production build** of a crate that depends on
+//! broker-adapter with default features does not compile the simulator and
+//! cannot import it.
+//!
+//! Caveat: Cargo unifies features across a workspace build. The quarantined
+//! `simulation/paper-runner` crate opts into `market-shaped-tests`, so in a
+//! workspace-wide build that feature can be enabled for broker-adapter and the
+//! simulator module may be compiled. This gate is therefore a default-build
+//! boundary, not a workspace-wide prohibition, and no claim is made that every
+//! possible workspace build excludes the simulator. Contract tests enable the
+//! feature explicitly; no gate command enables it by default.
 
 pub mod contract;
 pub mod error;

@@ -4,10 +4,18 @@
 //!
 //! It drives canonical dataset quotes through the engine to observe the
 //! execution path, and it constructs no strategy intent or decision. It refuses
-//! to run unless a verified NDC manifest/receipt pair, an explicit
-//! accepted-dataset proof and a real strategy-artifact digest are supplied and
-//! validated against the dataset bytes. Missing values stay missing; nothing is
+//! to run unless a structurally VERIFIED NDC manifest/receipt pair, an explicit
+//! ACCEPTED dataset proof and a real strategy-artifact digest are supplied and
+//! checked against the dataset bytes. Missing values stay missing; nothing is
 //! fabricated. An empty feature map is never reported as decision lineage.
+//!
+//! # Evidence caveat
+//!
+//! This probe checks that caller-supplied proof files declare `VERIFIED`,
+//! `ADMITTED` and `ACCEPTED` states and that their digests are mutually bound
+//! and bound to the dataset and artifact bytes. It does **NOT** verify NDC
+//! signatures or release authenticity, and it grants no rights or dataset
+//! acceptance. A positive result is an execution-path preflight only.
 
 use std::collections::{
     BTreeMap, //
