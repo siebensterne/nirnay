@@ -5,7 +5,18 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Bounded end-to-end paper/shadow certification harness"
+description = "SIMULATION ONLY: quarantined paper/shadow fixture harness; not a production application"
+
+# QUARANTINE: the Rust crate and its executable carry simulation-only names.
+# The Cargo package identity stays `paper-runner` because the architecture
+# layer registry outside this crate still names that package; renaming the
+# package without that registry would fail the repository architecture gate.
+[lib]
+name = "paper_runner_simulation"
+
+[[bin]]
+name = "paper-runner-simulation"
+path = "src/bin/paper_run.rs"
 
 [features]
 # Opt-in only: market-shaped test source and gated integration targets.
@@ -14,7 +25,7 @@ market-shaped-tests = []
 
 [dependencies]
 authoritative-oms.workspace = true
-broker-adapter.workspace = true
+broker-adapter = { workspace = true, features = ["market-shaped-tests"] }
 market-event.workspace = true
 market-kernel.workspace = true
 ops-runtime.workspace = true

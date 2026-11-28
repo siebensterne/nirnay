@@ -23,7 +23,7 @@ use authoritative_oms::{
     ReconciliationInput,
     reconcile,
 };
-use paper_runner::{
+use paper_runner_simulation::{
     PaperExecutionEvidence, //
     StrategySnapshot,
     apply_authoritative_fill,

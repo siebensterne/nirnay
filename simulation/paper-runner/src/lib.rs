@@ -1,9 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
-//! M2.8 bounded end-to-end paper/shadow certification harness.
+//! SIMULATION ONLY: quarantined M2.8 bounded end-to-end paper/shadow fixture harness.
 //!
 //! Wires the M2.1–M2.7 components into one deterministic pass over a synthetic
 //! verified session. This is a systems integration test, not a claim of real
-//! source capture, broker interaction, validated alpha or live readiness.
+//! source capture, broker interaction, validated alpha or live readiness. The
+//! crate lives under `simulation/`, is not a production application, and never
+//! fabricates strategy approval: a real, caller-supplied strategy artifact is
+//! loaded and gated by the runtime before any intent can be constructed.
 
 pub mod report;
 
@@ -103,7 +107,8 @@ use sha2::{
     Sha256,
 };
 use strategy_runtime::{
-    FrozenArtifact, //
+    ArtifactStatus, //
+    FrozenArtifact,
     Rational,
     RationalEmaCross, //
     RuntimeIntent,
@@ -164,6 +169,9 @@ pub struct PaperInput {
     pub disk_available_bytes: u64,
     /// Scripted broker behaviour: `ack`, `timeout` or `fill`.
     pub broker_behavior: String,
+    /// Path to a real, owner-supplied frozen strategy artifact. The harness
+    /// never fabricates approval or validation metadata itself.
+    pub strategy_artifact_path: String,
 }
 
 /// How the harness was started. This is chosen by the caller, never inferred
@@ -645,6 +653,8 @@ pub struct PaperRun {
     pub reconciliation: ReconciliationOutcome,
     pub mode: PaperMode,
     pub identity: PaperIdentity,
+    /// Digest of the real artifact bytes loaded for this simulation pass.
+    pub artifact_sha256: String,
     /// Authoritative snapshots supplied to each strategy decision, in order.
     pub strategy_snapshots: Vec<StrategySnapshot>,
 }
@@ -752,27 +762,25 @@ fn synthetic_session(input: &PaperInput) -> Result<KernelSession, String> {
     })
 }
 
-fn frozen_artifact(input: &PaperInput) -> FrozenArtifact {
-    FrozenArtifact {
-        candidate_id: "paper.rational-ema.v1".to_owned(),
-        hypothesis: "Synthetic systems fixture for end-to-end paper wiring".to_owned(),
-        return_source: "momentum".to_owned(),
-        universe: vec![input.instrument_id.clone()],
-        entry_rule: SUPPORTED_RULE.to_owned(),
-        exit_rule: "opposite_cross".to_owned(),
-        rebalance_frequency: Some("intraday".to_owned()),
-        experiment_ids: vec!["paper-exp-0001".to_owned()],
-        validation: strategy_runtime::ArtifactValidation {
-            walk_forward_windows: 2,
-            holdout_locked: true,
-            multiple_testing_correction: "bonferroni".to_owned(),
-            deflated_sharpe: "0.000000".to_owned(),
-            cost_model: "paper-fixture-no-costs".to_owned(),
-            probability_of_backtest_overfit: Some("1.000000".to_owned()),
-        },
-        status: strategy_runtime::ArtifactStatus::ApprovedForPaper,
-        artifact_sha256: String::new(),
+/// Load a real strategy artifact and gate it through the runtime. No approval,
+/// walk-forward, deflated-Sharpe, multiple-testing, cost-model or holdout value
+/// is constructed here: every validation field comes from the supplied artifact
+/// and the runtime re-validates it. An unvalidated or paper-approved artifact is
+/// refused so this quarantined harness cannot imply certification.
+fn load_strategy_artifact(input: &PaperInput) -> Result<(FrozenArtifact, String), String> {
+    if input.strategy_artifact_path.trim().is_empty() {
+        return Err("SIMULATION-ONLY: a real strategy artifact path is required".to_owned());
     }
+    let artifact =
+        FrozenArtifact::load(Path::new(&input.strategy_artifact_path), SUPPORTED_RULE)
+            .map_err(|error| format!("SIMULATION-ONLY: strategy artifact rejected: {error}"))?;
+    if artifact.status != ArtifactStatus::Validated {
+        return Err(
+            "SIMULATION-ONLY: only a validated strategy artifact is accepted here; no approval is fabricated".to_owned(),
+        );
+    }
+    let digest = artifact.artifact_sha256.clone();
+    Ok((artifact, digest))
 }
 
 fn order_intent(
@@ -882,7 +890,7 @@ pub fn paper_fill_event(
         account_scope: PAPER_ACCOUNT_SCOPE.to_owned(),
         charges_paise: 0,
         charge_status: authoritative_oms::ChargeStatus::Estimated,
-        provenance: "paper-runner synthetic fill".to_owned(),
+        provenance: "simulation-only paper-runner synthetic fill".to_owned(),
     }
 }
 
@@ -1173,7 +1181,10 @@ fn build_observations(
                 head_hash_hex: verification.head_hash_hex,
                 record_count: verification.record_count,
                 ledger_state_digest: projector.state().state_digest(),
-                opening_balance_evidence_ref: Some("paper-synthetic-statement".to_owned()),
+                // SIMULATION-ONLY fixture reference: no real statement backs this pass.
+                opening_balance_evidence_ref: Some(
+                    "simulation-only-synthetic-statement".to_owned(),
+                ),
             },
         )),
         reconciliation: Some(Observation::new(
@@ -1211,9 +1222,10 @@ fn build_observations(
             1,
             OperatorObservation {
                 kill_switch_engaged,
-                actor_id: "paper-synthetic-operator".to_owned(),
-                reason: "synthetic bounded paper run fixture".to_owned(),
-                release_evidence_ref: Some("paper-synthetic-release".to_owned()),
+                // SIMULATION-ONLY fixture identity: not an owner decision.
+                actor_id: "simulation-only-synthetic-operator".to_owned(),
+                reason: "simulation-only bounded paper fixture".to_owned(),
+                release_evidence_ref: Some("simulation-only-synthetic-release".to_owned()),
             },
         )),
     }
@@ -1280,6 +1292,8 @@ pub fn run_paper(input: &PaperInput, oms_path: &Path) -> Result<PaperRun, String
     let ledger_token = projector
         .fence("paper-runner-ledger")
         .map_err(|e| e.to_string())?;
+    // SIMULATION-ONLY hardcoded fixture opening balance: no production account
+    // is opened and no real statement is represented by this value.
     projector
         .open_account_fenced(
             &ledger_token,
@@ -1287,7 +1301,7 @@ pub fn run_paper(input: &PaperInput, oms_path: &Path) -> Result<PaperRun, String
             Paise(1_000_000),
             input.trade_date,
             OpeningBalanceEvidence {
-                statement_ref: "paper-synthetic-statement".to_owned(),
+                statement_ref: "simulation-only-synthetic-statement".to_owned(),
                 journal_ref: JournalRef {
                     sequence: 1,
                     hash_hex: store.state_digest().to_owned(),
@@ -1298,8 +1312,9 @@ pub fn run_paper(input: &PaperInput, oms_path: &Path) -> Result<PaperRun, String
         .map_err(|e| e.to_string())?;
     let mut instruments = BTreeMap::new();
 
+    let (artifact, artifact_sha256) = load_strategy_artifact(input)?;
     let mut strategy = RationalEmaCross::from_artifact(
-        &frozen_artifact(input),
+        &artifact,
         input.fast,
         input.slow,
         input.quantity,
@@ -1645,6 +1660,7 @@ pub fn run_paper(input: &PaperInput, oms_path: &Path) -> Result<PaperRun, String
         reconciliation,
         mode,
         identity,
+        artifact_sha256,
         strategy_snapshots,
     })
 }
@@ -1863,9 +1879,9 @@ mod startup_mode_tests {
         let foreign_release = second.authority.set_kill_switch(
             first_tokens.operator,
             false,
-            "paper-synthetic-operator".to_owned(),
+            "simulation-only-synthetic-operator".to_owned(),
             "fixture".to_owned(),
-            Some("paper-synthetic-release".to_owned()),
+            Some("simulation-only-synthetic-release".to_owned()),
         );
         assert!(
             foreign_release.is_err(),
