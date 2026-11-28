@@ -152,10 +152,10 @@ bench-neutral-self-test:
 # only: never part of check/CI and never a latency or throughput gate. The
 # artifact records the same correctness digests before and after measurement.
 bench-production:
-	cargo bench --locked -p paper-runner --bench production_components -- --run --out $(abspath evidence/performance/neutral-production-baseline-2026-11-27.json)
+	cargo bench --locked --manifest-path simulation/paper-runner/Cargo.toml --bench production_components -- --run --out $(abspath evidence/performance/neutral-production-baseline-2026-11-27.json)
 
 bench-production-self-test:
-	cargo bench --locked -p paper-runner --bench production_components -- --self-test
+	cargo bench --locked --manifest-path simulation/paper-runner/Cargo.toml --bench production_components -- --self-test
 
 rust-test:
 	cargo test --workspace --all-targets --locked
