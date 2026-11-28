@@ -12,9 +12,11 @@ injected patterns exercised by its self-test: Rust item names containing
 ``synthetic``, Rust type aliases resolving to a synthetic type, the named
 application symbols, evidence-label literals, provider admission in research
 admission modules, market-shaped fixture registration outside test targets, and
-quarantined names in Cargo dependency entries including aliases and
+quarantined names in Cargo dependency entries including single-line aliases and
 target-specific dependency tables. Rust comments are excluded before scanning,
-so documentation mentioning a quarantined name is not a finding.
+so documentation mentioning a quarantined name is not a finding. A multi-line
+alias table is outside this single-line regex coverage; the resolved metadata
+gate in ``scripts/check_cargo_graph.py`` covers it.
 
 Banned identifiers and literals are permitted only inside the explicit D11
 boundary: the top-level ``simulation/`` quarantine prefix, or a ``*/tests/*``
@@ -444,6 +446,23 @@ class SyntheticMarketPolicyTests(unittest.TestCase):
         self.assertEqual([item.match for item in findings], ["paper-runner"])
         self.assertTrue(all(item.rule == "quarantined-simulation-dependency"
                             for item in findings))
+
+    def test_multiline_alias_table_is_metadata_gate_scope(self) -> None:
+        """Verify the source scanner does not overclaim multi-line alias coverage.
+
+        The alias detector is a single-line regex: a ``package = "paper-runner"``
+        key on a different line from the dependency key is not associated with
+        it here. That shape is a documented coverage limit of this fast guard;
+        the resolved metadata gate in scripts/check_cargo_graph.py detects it.
+        """
+        text = (
+            "[dependencies]\n"
+            "renamed = {\n"
+            '    package = "paper-runner",\n'
+            '    path = "../../simulation/paper-runner",\n'
+            "}\n"
+        )
+        self.assertEqual(scan_text(text, path="apps/prod/Cargo.toml"), [])
 
     def test_target_specific_cargo_dependency_is_detected(self) -> None:
         """Verify a target-specific dependency table cannot hide the simulator."""
