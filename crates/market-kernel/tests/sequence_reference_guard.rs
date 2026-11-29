@@ -18,6 +18,7 @@ use market_kernel::{
     KernelError,   //
     KernelSession, //
     SourceObservation,
+    project_observation,
     project_session,
     projection::{
         BoundaryRefusal, //
@@ -144,6 +145,81 @@ fn upstox_connection_scope_local_counter_is_unverified() -> Result<(), Box<dyn s
     assert!(
         !events[0].is_actionable(),
         "an unverified event cannot drive exposure"
+    );
+    Ok(())
+}
+
+#[test]
+fn local_counter_is_never_clean_on_public_paths() -> Result<(), Box<dyn std::error::Error>> {
+    // A named snapshot and a mapped instrument would otherwise resolve to a
+    // Clean, actionable event from the public single-observation path.
+    let observation = upstox_observation("direct-frame", "NSE_EQ|A", 3, 1);
+    let s = session(vec![observation.clone()]);
+    let direct = project_observation(&s, &observation)?;
+    assert_eq!(
+        direct.quality,
+        StreamState::Unverified,
+        "project_observation demotes a capture-local counter"
+    );
+    assert_eq!(
+        direct.instrument_id, None,
+        "no canonical identity is published for a local counter"
+    );
+    assert_eq!(direct.sequence, None, "no source sequence is published");
+    assert!(
+        !direct.is_actionable(),
+        "the direct public path cannot return an actionable event"
+    );
+
+    let via_session = project_session(&s)?;
+    assert_eq!(via_session.len(), 1, "one observation projects once");
+    assert_eq!(
+        via_session[0].quality,
+        StreamState::Unverified,
+        "project_session demotes the same observation"
+    );
+    assert!(
+        !via_session[0].is_actionable(),
+        "the session public path cannot return an actionable event"
+    );
+    Ok(())
+}
+
+#[test]
+fn local_receive_origin_is_demoted_without_continuity() -> Result<(), Box<dyn std::error::Error>> {
+    let mut observation = provider_observation("local-receive", "NSE_EQ|A", 5, 1);
+    observation.origin_class = OriginClass::LocalReceive;
+    observation.source_id = "unlisted-source".to_owned();
+    observation.channel_id = Some("unlisted-channel".to_owned());
+    observation.sequence_scope = SequenceScope::Connection;
+    assert_eq!(
+        classify_sequence_trust(&observation),
+        SequenceTrust::LocalCounterOnly,
+        "a local receive act is local by definition, outside the registry"
+    );
+    assert_eq!(
+        ContinuityKey::for_observation(&observation),
+        None,
+        "a local receive origin never opens a continuity tracker"
+    );
+
+    let s = session(vec![observation.clone()]);
+    let direct = project_observation(&s, &observation)?;
+    assert_eq!(
+        direct.quality,
+        StreamState::Unverified,
+        "the direct public path demotes a local receive origin"
+    );
+    assert_eq!(direct.sequence, None, "no source sequence is claimed");
+    assert!(
+        !direct.is_actionable(),
+        "a local receive origin cannot drive exposure"
+    );
+    let via_session = project_session(&s)?;
+    assert_eq!(
+        via_session[0].quality,
+        StreamState::Unverified,
+        "the session public path demotes a local receive origin"
     );
     Ok(())
 }

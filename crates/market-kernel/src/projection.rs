@@ -174,9 +174,11 @@ pub enum BoundaryRefusal {
 /// TEMPORARY boundary control while the RRP-004 converter awaits an approved
 /// migration record. A raw frame digest is capture evidence, never a reference
 /// snapshot; a provider instrument id is not a canonical id without a
-/// validated mapping. The bare-digest and verbatim-id checks are scoped to the
-/// capture-local provenance registry so an unrelated source is not silently
-/// reclassified by this temporary control.
+/// validated mapping. The raw-frame-digest check is global: a capture frame
+/// digest is never a reference snapshot for any provenance. Only the
+/// bare-digest and verbatim-id checks are scoped to the capture-local
+/// provenance registry, so an unrelated source is not silently reclassified by
+/// this temporary control.
 pub fn check_reference_claim(
     observation: &SourceObservation,
     session: &KernelSession,
@@ -209,6 +211,11 @@ pub fn check_reference_claim(
 }
 
 /// Project one verified observation into a kernel event.
+///
+/// Fail closed for any provenance classified `LocalCounterOnly`: such an
+/// observation is demoted to `Unverified` with no canonical identity here, so
+/// neither this public path nor `project_session` can return a clean event for
+/// a local capture/receive counter.
 pub fn project_observation(
     session: &KernelSession,
     observation: &SourceObservation,
@@ -276,6 +283,14 @@ pub fn project_observation(
     }
     event.evidence_token = observation.evidence_token.clone();
     event.payload = observation.payload.clone();
+    if classify_sequence_trust(observation) == SequenceTrust::LocalCounterOnly {
+        // TEMPORARY boundary control: `observation_only` defaults to Clean, so
+        // direct callers of this public function must be demoted here too.
+        // A named snapshot and a mapped instrument do not make a capture-local
+        // counter a source sequence or an actionable event.
+        event.quality = StreamState::Unverified;
+        event.instrument_id = None;
+    }
     Ok(event)
 }
 
